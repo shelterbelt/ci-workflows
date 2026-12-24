@@ -3,10 +3,10 @@ description: Says how many tests ran and how many were skipped
 
 inputs:
   format:
-    description: Kind of report, one of go
+    description: Kind of report, one of junit, jest, go, xcresult or number
     required: true
   path:
-    description: Report files, one path or glob per line
+    description: Report files, one path or glob per line. For number, the number itself
     required: true
   outcome:
     description: The outcome of the step that ran the tests, steps.<id>.outcome
