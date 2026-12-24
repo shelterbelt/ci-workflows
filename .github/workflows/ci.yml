@@ -69,10 +69,36 @@ jobs:
           printf '%s\n' "$output" | sed 's/^::error::/refused, as wanted: /'
           [ "$status" -eq 1 ]
 
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      ACTIONLINT: rhysd/actionlint@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667 # 1.7.12
+      ZIZMOR: ghcr.io/zizmorcore/zizmor@sha256:ecd3ffe6158de1322e05a044ed43749bee12b1dccb7e1a7859bc6ac4b2a1c516 # 1.33.1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Pull the lint images
+        run: |
+          for image in "$ACTIONLINT" "$ZIZMOR"; do
+            for attempt in 1 2 3; do
+              docker pull --quiet "$image" && break
+              [ "$attempt" -lt 3 ] || exit 1
+              sleep 10
+            done
+          done
+      - name: actionlint
+        run: docker run --rm -v "$PWD:/repo:ro" -w /repo "$ACTIONLINT" -color=false
+      - name: zizmor
+        run: docker run --rm -v "$PWD:/repo:ro" -w /repo "$ZIZMOR" --offline .
+
   # This job does not use ./gate on purpose: a change that made the gate always
   # pass would then approve itself. No job in this workflow may be skipped.
   ci-ok:
-    needs: [unit, smoke]
+    needs: [unit, smoke, lint]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5

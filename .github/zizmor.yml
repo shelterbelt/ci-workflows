@@ -1,0 +1,14 @@
+rules:
+  unpinned-uses:
+    config:
+      policies:
+        # These actions are released by moving a tag such as v1.
+        "shelterbelt/ci-workflows/*": ref-pin
+        # Everyone else's actions need a full commit hash.
+        "*": hash-pin
+  self-repository:
+    # This audit asks for "$/gate" instead of "./gate". actionlint 1.7.12
+    # rejects "$/", and no job here fetches code that could replace an action.
+    # Drop this once actionlint accepts the newer form.
+    ignore:
+      - ci.yml
