@@ -1,0 +1,20 @@
+name: gate
+description: One pass or fail verdict over every job that the calling job needs
+
+inputs:
+  needs:
+    description: The needs context of the calling job, converted with toJSON
+    required: true
+  allowed-skips:
+    description: Space-separated job:output pairs, where output is an output of the job named changes
+    required: false
+    default: ''
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        NEEDS: ${{ inputs.needs }}
+        ALLOWED_SKIPS: ${{ inputs.allowed-skips }}
+      run: bash "$GITHUB_ACTION_PATH/gate.sh"

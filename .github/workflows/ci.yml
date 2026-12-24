@@ -1,0 +1,61 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  unit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run every test script
+        run: |
+          found=0
+          for script in tests/test-*.sh; do
+            [ -f "$script" ] || continue
+            echo "== $script"
+            bash "$script"
+            found=$((found + 1))
+          done
+          [ "$found" -gt 0 ]
+
+  # This job does not use ./gate on purpose: a change that made the gate always
+  # pass would then approve itself. No job in this workflow may be skipped.
+  ci-ok:
+    needs: [unit]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Every needed job succeeded
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "results: $RESULTS"
+          count=0
+          for result in $RESULTS; do
+            if [ "$result" != success ]; then
+              echo "::error::a needed job ended with: $result"
+              exit 1
+            fi
+            count=$((count + 1))
+          done
+          if [ "$count" -eq 0 ]; then
+            echo "::error::no needed job results"
+            exit 1
+          fi
