@@ -1,0 +1,24 @@
+name: changes
+description: Says whether anything outside a skip pattern changed, and answers true when unsure
+
+inputs:
+  skip-regex:
+    description: Extended regular expression. Build unless every changed file path matches it.
+    required: true
+
+outputs:
+  build:
+    description: true or false
+    value: ${{ steps.changes.outputs.build }}
+
+runs:
+  using: composite
+  steps:
+    - id: changes
+      shell: bash
+      env:
+        EVENT: ${{ github.event_name }}
+        REF_TYPE: ${{ github.ref_type }}
+        BEFORE: ${{ github.event.before }}
+        SKIP_REGEX: ${{ inputs.skip-regex }}
+      run: bash "$GITHUB_ACTION_PATH/changes.sh"
