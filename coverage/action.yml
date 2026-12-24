@@ -1,0 +1,44 @@
+name: coverage
+description: Shows the coverage of a run in its summary and in a pull request comment, and never fails it
+
+inputs:
+  pattern:
+    description: Shell pattern for the names of the artifacts that hold coverage files
+    required: false
+    default: 'coverage-*'
+  exclude:
+    description: octocov path patterns to leave out, one per line
+    required: false
+    default: ''
+  github-token:
+    description: Token that reads the artifacts and writes the comment
+    required: false
+    default: ${{ github.token }}
+
+runs:
+  using: composite
+  steps:
+    - id: collect
+      shell: bash
+      env:
+        PATTERN: ${{ inputs.pattern }}
+        EXCLUDE: ${{ inputs.exclude }}
+        GH_TOKEN: ${{ inputs.github-token }}
+      run: bash "$GITHUB_ACTION_PATH/coverage.sh"
+    # A JavaScript step, because only those are given the token that octocov
+    # needs to store a report as an artifact.
+    - if: steps.collect.outputs.found == 'true'
+      uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+      env:
+        OCTOCOV: ${{ steps.collect.outputs.octocov }}
+        OCTOCOV_CONFIG: ${{ steps.collect.outputs.config }}
+        OCTOCOV_GITHUB_TOKEN: ${{ inputs.github-token }}
+        REPORT_JS: ${{ steps.collect.outputs.report }}
+      with:
+        github-token: ${{ inputs.github-token }}
+        script: |
+          try {
+            await require(process.env.REPORT_JS)({ core, exec });
+          } catch (error) {
+            core.warning(`coverage: ${error.message}`);
+          }

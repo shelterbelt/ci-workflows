@@ -1,0 +1,28 @@
+name: test-count
+description: Says how many tests ran and how many were skipped
+
+inputs:
+  format:
+    description: Kind of report, one of go
+    required: true
+  path:
+    description: Report files, one path or glob per line
+    required: true
+  outcome:
+    description: The outcome of the step that ran the tests, steps.<id>.outcome
+    required: true
+  label:
+    description: What was tested, shown in brackets
+    required: false
+    default: ''
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        FORMAT: ${{ inputs.format }}
+        REPORTS: ${{ inputs.path }}
+        OUTCOME: ${{ inputs.outcome }}
+        LABEL: ${{ inputs.label }}
+      run: bash "$GITHUB_ACTION_PATH/test-count.sh"
