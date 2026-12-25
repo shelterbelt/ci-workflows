@@ -1,11 +1,12 @@
 # ci-workflows
 
-Shared GitHub Actions building blocks. Four composite actions:
+Shared GitHub Actions building blocks. Five composite actions:
 
 | Action | What it does |
 |---|---|
 | `gate` | Turns every job that `ci-ok` needs into one pass or fail |
 | `changes` | Says whether a costly build is needed for the files that changed |
+| `xcode-coverage` | Turns the coverage of an Xcode test run into a file that `coverage` reads |
 | `test-count` | States how many tests ran and how many were skipped |
 | `coverage` | Shows the coverage of a run, without ever failing it |
 
@@ -117,6 +118,41 @@ starting, so the required check never appears.
 A job that needs a skipped job is skipped too, so list it in `allowed-skips` as
 well.
 
+## xcode-coverage
+
+Turns the coverage in the result bundle of an Xcode test run into an LCOV file,
+which `coverage` can read. Use it on the macOS runner that ran the tests, with
+`if: ${{ !cancelled() }}` so that a failed run is shown too.
+
+| Input | Required | Meaning |
+|---|---|---|
+| `result-bundle` | yes | Path of the `.xcresult` of a test run made with `-enableCodeCoverage YES` and `-resultBundlePath` |
+| `output` | yes | LCOV file to write |
+| `exclude` | no, default empty | Extended regular expression on repository paths. Matching files are left out. Several expressions go on one line each |
+
+```yaml
+      - if: ${{ !cancelled() }}
+        uses: shelterbelt/ci-workflows/xcode-coverage@v1
+        with:
+          result-bundle: ${{ runner.temp }}/tests.xcresult
+          output: ${{ runner.temp }}/coverage/xcode.lcov
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-xcode
+          path: ${{ runner.temp }}/coverage/
+          if-no-files-found: ignore
+          retention-days: 1
+```
+
+Only files of the repository are listed. Files under `Pods/` and files in a folder
+whose name ends in `Tests` are always left out, so that neither third-party code
+nor the tests themselves count towards the figure.
+
+It never fails a run. A missing result bundle, a report that cannot be read and a
+report without a file of the repository give a warning and no file, and
+`coverage` then answers `Coverage: no data` if nothing else was uploaded.
+
 ## test-count
 
 Run it after the test step, with `if: ${{ !cancelled() }}` so that it also
@@ -211,8 +247,10 @@ pull request from a fork that cannot be commented on, is only a warning.
 for t in tests/test-*.sh; do bash "$t" || break; done
 ```
 
-The workflow also runs the actions, `actionlint` and `zizmor`. Its own `ci-ok`
-does not use `./gate`, so that a broken gate cannot approve itself.
+The workflow also runs the actions that work on Linux, `actionlint` and
+`zizmor`. Its own `ci-ok` does not use `./gate`, so that a broken gate cannot
+approve itself. `xcode-coverage` is tested with a stand-in for `xcrun`; a real
+run is proven by a caller before the tag moves.
 
 This repo shows no coverage figure, because it holds shell scripts and workflow
 actions, not application code.
