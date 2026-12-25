@@ -1,0 +1,24 @@
+name: xcode-coverage
+description: Turns the coverage of an Xcode result bundle into an LCOV file, and never fails
+
+inputs:
+  result-bundle:
+    description: Path of the .xcresult of a test run that collected coverage
+    required: true
+  output:
+    description: LCOV file to write
+    required: true
+  exclude:
+    description: Extended regular expression for repository paths to leave out
+    required: false
+    default: ''
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        RESULT_BUNDLE: ${{ inputs.result-bundle }}
+        OUTPUT: ${{ inputs.output }}
+        EXCLUDE: ${{ inputs.exclude }}
+      run: bash "$GITHUB_ACTION_PATH/xcode-coverage.sh"
