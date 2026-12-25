@@ -32,13 +32,16 @@ jobs:
             found=$((found + 1))
           done
           [ "$found" -gt 0 ]
+          echo "Tests ran: $found, skipped: 0 (scripts)" | tee -a "$GITHUB_STEP_SUMMARY"
 
-  # Runs both actions the way a caller would.
+  # Runs the actions the way a caller would.
   smoke:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       contents: read
+      # coverage lists the artifacts of the run.
+      actions: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -68,6 +71,22 @@ jobs:
           output="$(bash gate/gate.sh)" || status=$?
           printf '%s\n' "$output" | sed 's/^::error::/refused, as wanted: /'
           [ "$status" -eq 1 ]
+      - name: Make a small test report
+        run: >-
+          printf '<testsuite><testcase name="a"/><testcase name="b"><skipped/></testcase></testsuite>'
+          >"$RUNNER_TEMP/report.xml"
+      - name: Run test-count
+        uses: ./test-count
+        with:
+          format: junit
+          path: ${{ runner.temp }}/report.xml
+          outcome: success
+          label: smoke
+      # No artifact matches, so this answers "no data" and posts nothing.
+      - name: Run coverage
+        uses: ./coverage
+        with:
+          pattern: no-such-artifact-*
 
   lint:
     runs-on: ubuntu-24.04
