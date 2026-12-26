@@ -74,6 +74,7 @@ case "$1 $2" in
     ;;
   "run download")
     [ -z "${DOWNLOAD_FAILS:-}" ] || exit 1
+    [ -z "${DOWNLOAD_HANGS:-}" ] || exec /bin/sleep 30
     while [ $# -gt 0 ]; do
       [ "$1" = --name ] && name="$2"
       [ "$1" = --dir ] && dir="$2"
@@ -108,6 +109,7 @@ printf '#!/usr/bin/env bash\necho "sleep $*" >>"${CALLS}"\n' >"${TMP}/bin/sleep"
 cat >"${TMP}/release/octocov" <<'EOF'
 #!/usr/bin/env bash
 echo "octocov $*" >>"${CALLS}"
+[ -z "${OCTOCOV_HANGS:-}" ] || exec /bin/sleep 30
 printf '%b' "${OCTOCOV_PRINTS-             main (abc1234)\\n  \\033[1mCoverage\\033[0m             60.2%  \\n    Files    2\\n}"
 printf '%b' "${OCTOCOV_COMPLAINS-}" >&2
 exit "${OCTOCOV_STATUS:-0}"
@@ -368,6 +370,29 @@ assert "an octocov that cannot be started is status 0" test "${status}" -eq 0
 
 fresh
 artifact coverage-go a.out
+step
+report OCTOCOV_HANGS=1 OCTOCOV_TIME_LIMIT=1
+assert "an octocov that stalls is stopped with a warning" warns "did not finish in time"
+assert "an octocov that stalls is status 0" test "${status}" -eq 0
+
+# The collecting step as action.yml runs it, with a short limit.
+collect="$(sed -n '/^      run: >-$/,/gave up collecting/p' "${ACTION}" | sed '1d' | tr '\n' ' ')"
+fresh
+artifact coverage-go a.out
+status=0
+started=${SECONDS}
+output="$(env PATH="${TMP}/bin:${PATH}" CALLS="${TMP}/run/calls" \
+  ARTIFACTS="${TMP}/run/artifacts" RELEASE="${TMP}/release" SUM="${SHA256}" \
+  RUNNER_TEMP="${TMP}/run/temp" GITHUB_OUTPUT="${TMP}/run/out" \
+  GITHUB_REPOSITORY=owner/repo GITHUB_RUN_ID=42 DOWNLOAD_HANGS=1 COLLECT_TIME_LIMIT=2 \
+  GITHUB_ACTION_PATH="${REPO_ROOT}/coverage" bash -eo pipefail -c "${collect}" 2>&1)" || status=$?
+assert "a download that stalls is stopped with a warning" warns "gave up collecting"
+assert "a download that stalls is status 0" test "${status}" -eq 0
+assert "a download that stalls is stopped at the limit" test "$((SECONDS - started))" -lt 20
+assert "a download that stalls reports nothing" test -z "$(result found)"
+
+fresh
+artifact coverage-go a.out
 step RUNNER_TEMP="${TMP}/no-such-folder"
 assert "an unexpected error warns" warns ""
 assert "an unexpected error is status 0" test "${status}" -eq 0
@@ -385,7 +410,9 @@ for input in pattern exclude github-token; do
 done
 assert "takes the artifacts named coverage-* by default" grep -q -F "default: 'coverage-*'" "${ACTION}"
 assert "runs the script from the action folder" \
-  grep -q -F 'run: bash "$GITHUB_ACTION_PATH/coverage.sh"' "${ACTION}"
+  grep -q -F 'bash "$GITHUB_ACTION_PATH/coverage.sh"' "${ACTION}"
+assert "limits the time of the collecting step" \
+  grep -q -F "COLLECT_TIME_LIMIT: '150'" "${ACTION}"
 assert "starts report.js only when files were found" \
   grep -q -F "if: steps.collect.outputs.found == 'true'" "${ACTION}"
 assert "pins github-script to a commit" \
