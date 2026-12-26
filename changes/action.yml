@@ -1,5 +1,5 @@
 name: changes
-description: Says whether anything outside a skip pattern changed, and answers true when unsure
+description: Says whether anything outside a skip pattern changed or the previous push did not pass, and answers true when unsure
 
 inputs:
   skip-regex:
@@ -21,4 +21,6 @@ runs:
         REF_TYPE: ${{ github.ref_type }}
         BEFORE: ${{ github.event.before }}
         SKIP_REGEX: ${{ inputs.skip-regex }}
+        # Reads the runs of the previous push; needs actions: read in the job.
+        GH_TOKEN: ${{ github.token }}
       run: bash "$GITHUB_ACTION_PATH/changes.sh"
