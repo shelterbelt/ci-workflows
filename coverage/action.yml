@@ -24,7 +24,14 @@ runs:
         PATTERN: ${{ inputs.pattern }}
         EXCLUDE: ${{ inputs.exclude }}
         GH_TOKEN: ${{ inputs.github-token }}
-      run: bash "$GITHUB_ACTION_PATH/coverage.sh"
+        COLLECT_TIME_LIMIT: '150'
+      # A download that stalls must not run into the job's own limit, which
+      # would turn the run red. With the limit of report.js this stays under
+      # five minutes.
+      run: >-
+        timeout --kill-after=5 "$COLLECT_TIME_LIMIT"
+        bash "$GITHUB_ACTION_PATH/coverage.sh"
+        || echo "::warning::coverage: gave up collecting the coverage files"
     # A JavaScript step, because only those are given the token that octocov
     # needs to store a report as an artifact.
     - if: steps.collect.outputs.found == 'true'

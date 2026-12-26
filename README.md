@@ -240,6 +240,8 @@ List `coverage` in `ci-ok.needs` like every other job; it needs no entry in
 `allowed-skips`. It does not turn a run red: without coverage files it prints
 `Coverage: no data`, and every problem inside it, such as a failed download or a
 pull request from a fork that cannot be commented on, is only a warning.
+Collecting the files is stopped after 150 seconds and octocov after 90, so a
+stall is a warning too, before the job's own limit of five minutes.
 
 ## Working on this repository
 
