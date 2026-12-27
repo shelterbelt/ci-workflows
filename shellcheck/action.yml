@@ -1,0 +1,8 @@
+name: shellcheck
+description: Checks the tracked shell scripts of the repository with shellcheck and fails on errors only
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: bash "$GITHUB_ACTION_PATH/shellcheck.sh"

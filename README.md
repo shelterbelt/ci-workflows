@@ -1,6 +1,6 @@
 # ci-workflows
 
-Shared GitHub Actions building blocks. Five composite actions:
+Shared GitHub Actions building blocks. Six composite actions:
 
 | Action | What it does |
 |---|---|
@@ -9,6 +9,7 @@ Shared GitHub Actions building blocks. Five composite actions:
 | `xcode-coverage` | Turns the coverage of an Xcode test run into a file that `coverage` reads |
 | `test-count` | States how many tests ran and how many were skipped |
 | `coverage` | Shows the coverage of a run, without ever failing it |
+| `shellcheck` | Checks the shell scripts of a repository for errors |
 
 ## Referencing these actions
 
@@ -255,6 +256,34 @@ List `coverage` in `ci-ok.needs` like every other job; it needs no entry in
 pull request from a fork that cannot be commented on, is only a warning.
 Collecting the files is stopped after 150 seconds and octocov after 90, so a
 stall is a warning too, before the job's own limit of five minutes.
+
+## shellcheck
+
+Runs [shellcheck](https://www.shellcheck.net) over the shell scripts of the
+repository, from a pinned image in a container without network that only reads
+the files. It takes no input.
+
+It checks every tracked `*.sh` file and every tracked file whose first line names
+`sh` or `bash`, with or without `env`. Scripts for zsh or another language are
+left out unless their name ends in `.sh`, and so are untracked files and links to
+folders. The log states how many files it took: `Shell files checked: 12`.
+
+Only findings of the level `error` turn it red; warnings and notes do not. Finding
+no shell file at all is also a failure, so that a check that looked at nothing
+cannot pass, and so is an image that cannot be pulled after three tries.
+
+```yaml
+  shell:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: shelterbelt/ci-workflows/shellcheck@v1
+```
 
 ## Working on this repository
 

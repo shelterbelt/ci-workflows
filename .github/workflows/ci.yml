@@ -87,6 +87,8 @@ jobs:
         uses: ./coverage
         with:
           pattern: no-such-artifact-*
+      - name: Run shellcheck
+        uses: ./shellcheck
 
   lint:
     runs-on: ubuntu-24.04
