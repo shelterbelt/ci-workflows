@@ -166,8 +166,9 @@ fi
 # fetch PATH COMMIT FILE: leaves no file when it cannot be read.
 fetch() {
   if [[ ! "$1" =~ ^[A-Za-z0-9._/-]+$ || "$1" == *..* ]] ||
-    ! api -H 'Accept: application/vnd.github.raw+json' "repos/${repo}/contents/$1?ref=$2" >"$3"; then
+    ! api -H 'Accept: application/vnd.github.raw+json' "repos/${repo}/contents/$1?ref=$2" >"$3" 2>/dev/null; then
     rm -f "$3"
+    echo "security-report: a file is missing or cannot be read at ${2:0:12}"
   fi
 }
 
@@ -200,12 +201,13 @@ newest_run() {
         end'
 }
 
+# The app writes "Commit scanned: 1" and "Commits scanned: 2".
 # read_run LINE: sets run_status, run_conclusion, run_url, run_text, run_commits.
 read_run() {
   IFS=$'\t' read -r run_status run_conclusion run_url run_text <<<"$1" || true
   # The app writes the figure in bold.
   run_text="${run_text//\*/}"
-  run_commits="$(sed -n 's/^Commits scanned: *\([0-9][0-9]*\).*/\1/p' <<<"${run_text:-}")"
+  run_commits="$(sed -n 's/^Commits\{0,1\} scanned: *\([0-9][0-9]*\).*/\1/p' <<<"${run_text:-}")"
 }
 
 passed() {
