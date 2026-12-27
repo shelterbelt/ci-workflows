@@ -78,12 +78,25 @@ no changed files, and a pattern that is empty, invalid or matches everything.
 Renames count on both sides, so moving a source file into a skipped path still
 builds.
 
+After a push to a branch there is one condition more: the build is skipped only
+when the previous push to that branch has a green run of the same workflow. A
+run of that push that is still going, was cancelled, failed or does not exist
+means `true`, so a green check on a documentation push rests on a run before it
+that passed. A commit that got no push run of its own, such as a merge made with
+`GITHUB_TOKEN`, does not count as passed. Pull requests are compared with their
+base as before.
+
+To read those runs the job needs `actions: read` besides `contents: read`.
+Without it the action cannot ask, and a push always builds.
+
 ```yaml
   changes:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       contents: read
+      # Reads the runs of the previous push. Without it, a push always builds.
+      actions: read
     outputs:
       build: ${{ steps.changes.outputs.build }}
     steps:
