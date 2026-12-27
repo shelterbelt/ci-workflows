@@ -4,8 +4,8 @@
 # summary and the pull request comment and ends with the verdict. It runs no code
 # of the change and needs no checkout.
 #
-# ARTIFACTS      Space-separated names of the scans. The result of the scan
-#                <name> is the artifact security-<name>.
+# ARTIFACTS      Space-separated names of the artifacts that hold results, such as
+#                security-scan.
 # NEEDS          toJSON(needs).
 # ACCEPT_FILE    Path of the accept list in the repository.
 # BASELINE_FILE  Path of the baseline in the repository.
@@ -96,10 +96,10 @@ for scan in ${scans[@]+"${scans[@]}"}; do
     problem "the name of a scan is not valid"
     continue
   fi
-  if ! grep -q -x -F -- "security-${scan}" <<<"$listing"; then
+  if ! grep -q -x -F -- "${scan}" <<<"$listing"; then
     problem "the result of the scan ${scan} is missing"
   elif limited 120 gh run download "$GITHUB_RUN_ID" --repo "$repo" \
-    --name "security-${scan}" --dir "$work/results/${scan}"; then
+    --name "${scan}" --dir "$work/results/${scan}"; then
     echo "$scan" >>"$work/names"
   else
     problem "the result of the scan ${scan} cannot be downloaded"

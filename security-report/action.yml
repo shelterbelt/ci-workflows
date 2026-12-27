@@ -3,9 +3,9 @@ description: One verdict over the scans of a run and GitGuardian's result, shown
 
 inputs:
   artifacts:
-    description: Space-separated names of the scans, as given to security-scan
+    description: Space-separated names of the artifacts with results; security-scan names its artifact security-<name>
     required: false
-    default: scan
+    default: security-scan
   needs:
     description: The needs context of the calling job, converted with toJSON
     required: true
