@@ -334,6 +334,9 @@ judge_push() {
       passed "GitGuardian reported success for the pushed commit. ${run_text}"
       return
     fi
+    # With no start there is nothing to count and nothing to walk, so waiting
+    # cannot change the answer.
+    [ -n "$push_count" ] || break
     uncovered=''
     for commit in $push_commits; do
       [[ "$covered" != *" $commit "* ]] || continue
