@@ -132,6 +132,11 @@ def read_scans(work, names, snapshot, problems):
 # --- the accept list ------------------------------------------------------
 
 FIELDS = ("id", "path", "reason", "expires")
+OPTIONAL = ("also", "package")
+SUMMARY_LIMIT = 900_000
+COMMENT_LIMIT = 60_000
+# More examined files than this are listed below the table instead of in it.
+LISTED = 20
 
 
 def parse_date(text):
@@ -161,6 +166,7 @@ def entry_problems(raw):
     if not isinstance(raw, dict):
         return ["it is not an object"]
     wrong = [f"{field} is missing or empty" for field in FIELDS if not is_text(raw.get(field))]
+    wrong += [f"unknown field {field}" for field in sorted(set(raw) - set(FIELDS + OPTIONAL))]
     if is_text(raw.get("expires")):
         try:
             parse_date(raw["expires"])
@@ -179,16 +185,29 @@ def valid_entries(raws, errors):
         wrong = entry_problems(raw)
         errors += [f"{entry_name(raw, index)}: {reason}" for reason in wrong]
         if not wrong:
-            entries.append(dict(raw, until=parse_date(raw["expires"])))
+            entry = dict(raw, until=parse_date(raw["expires"]))
+            errors += [f"{entry_name(raw, index)} appears twice"
+                       for other in entries if same_finding(entry, other)]
+            entries.append(entry)
     return sorted(entries, key=lambda e: (e["path"], e["id"], e.get("package", "")))
+
+
+def ids_of(entry):
+    also = entry.get("also")
+    return {entry.get("id")} | set(also if isinstance(also, list) else [])
+
+
+def same_finding(one, other):
+    """Whether two accept entries can name the same finding."""
+    packages = {one.get("package"), other.get("package")}
+    return (one["path"] == other["path"] and bool(ids_of(one) & ids_of(other))
+            and (len(packages) == 1 or None in packages))
 
 
 def covers(entry, item):
     """Whether an accept entry names this finding."""
-    also = entry.get("also")
-    ids = {entry.get("id")} | set(also if isinstance(also, list) else [])
     return (entry.get("path") == item["path"]
-            and bool(ids & ({item["rule"]} | set(item["also"])))
+            and bool(ids_of(entry) & ({item["rule"]} | set(item["also"])))
             and entry.get("package") in (None, item["package"]))
 
 
@@ -209,15 +228,21 @@ def read_baseline(path):
     return {s: Counter(keys) for s, keys in data["findings"].items()}, set(data["codeql"])
 
 
-def proof(scans, scanner, key, old, added):
-    """How many of the added entries the base is shown to have."""
+def proof(scans, changed, scanner, key, old, added):
+    """How many of the added entries the base is shown to have. A scan without a
+    result of the base shows it only for a file that the change does not touch."""
     scan = scans.get(scanner)
-    if scan is None or not scan["has_base"]:
+    if scan is None:
         return 0
-    return min(added, max(0, scan["base"][key] - old))
+    if scan["has_base"]:
+        return min(added, max(0, scan["base"][key] - old))
+    item = scan["head"].get(key)
+    if scan["compare"] != "baseline" or item is None or changed is None or item["path"] in changed:
+        return 0
+    return min(added, max(0, item["count"] - old))
 
 
-def judge_baseline(scans, change, base):
+def judge_baseline(scans, changed, change, base):
     """Returns (effective, added, removed, unproven). The version of the base
     counts, plus those added entries for which the base has the finding."""
     new, new_codeql = change
@@ -228,7 +253,7 @@ def judge_baseline(scans, change, base):
         after = new.get(scanner, Counter())
         effective[scanner] = Counter(before)
         for key, count in sorted((after - before).items()):
-            proven = proof(scans, scanner, key, before[key], count)
+            proven = proof(scans, changed, scanner, key, before[key], count)
             effective[scanner][key] += proven
             added.append((scanner, key, count))
             if proven < count:
@@ -253,8 +278,14 @@ def judge(scans, entries, baseline, snapshot, today):
             count = item["count"]
             matching = [e for e in entries if covers(e, item)]
             entry = next((e for e in matching if e["until"] >= today), None)
+            expired = None
             if entry:
                 parts = {"accepted": count}
+            elif matching:
+                # It was accepted until a day that has passed: it counts as new,
+                # also when the base or the baseline has it.
+                parts = {"new": count}
+                expired = max(e["expires"] for e in matching)
             else:
                 if snapshot or scan["compare"] == "baseline":
                     known = baseline.get(name, Counter())[key]
@@ -265,7 +296,7 @@ def judge(scans, entries, baseline, snapshot, today):
             for status, number in parts.items():
                 if number:
                     rows[status].append({"scanner": name, "item": item, "count": number,
-                                         "entry": entry})
+                                         "entry": entry, "expired": expired})
                     totals[name][status] += number
     for listed in rows.values():
         listed.sort(key=lambda r: (RANK[r["item"]["severity"]], r["item"]["path"],
@@ -296,14 +327,40 @@ def safe_id(text):
     return re.sub(r"[^A-Za-z0-9._:/-]", "?", text)[:80]
 
 
+def named(rows):
+    """The ids of the findings, for the verdict."""
+    ids = sorted({safe_id(r["item"]["rule"]) for r in rows})
+    more = f" and {len(ids) - 10} more" if len(ids) > 10 else ""
+    return ", ".join(ids[:10]) + more
+
+
 def block(title, rows, head=(), tail=()):
     return {"title": title, "head": list(head), "rows": list(rows), "tail": list(tail)}
 
 
-def assemble(header, blocks):
+def assemble(header, blocks, limit):
+    """The report, with rows left out from the end when it would get too long."""
+    def size(lines):
+        return sum(len(line.encode("utf-8")) + 1 for line in lines)
+
+    # What stays in every case, with room for the note about what is left out.
+    room = limit - size(header) - sum(
+        size(["", part["title"], ""] + part["head"] + part["tail"]) + 200 for part in blocks)
     lines = list(header)
+    full = False
     for part in blocks:
-        lines += ["", part["title"], ""] + part["head"] + part["rows"] + part["tail"]
+        kept = 0
+        for row in part["rows"]:
+            cost = size([row])
+            full = full or cost > room
+            if full:
+                break
+            room -= cost
+            kept += 1
+        lines += ["", part["title"], ""] + part["head"] + part["rows"][:kept] + part["tail"]
+        if kept < len(part["rows"]):
+            lines += ["", f"{len(part['rows']) - kept} more are left out here, to stay within "
+                          "GitHub's size limit. The job log lists every one."]
     return "\n".join(lines) + "\n"
 
 
@@ -347,8 +404,18 @@ def paste_entries(rows, today, accept_path):
 def examined_cell(examined):
     if not examined:
         return "nothing to examine"
+    if len(examined) > LISTED:
+        totals = Counter()
+        for entry in examined:
+            totals[entry["unit"]] += entry["count"]
+        return f"{len(examined)} files, listed below: " + ", ".join(
+            f"{count} {md(unit)}" for unit, count in sorted(totals.items()))
+    return "<br>".join(examined_lines(examined))
+
+
+def examined_lines(examined):
     listed = sorted(examined, key=lambda e: (e["path"], e["unit"]))
-    return "<br>".join(f"{md(e['path'])}: {e['count']} {md(e['unit'])}" for e in listed)
+    return [f"{md(e['path'])}: {e['count']} {md(e['unit'])}" for e in listed]
 
 
 def covered_by(raw, scans):
@@ -367,16 +434,37 @@ def described(raw, field):
 
 
 def accept_changes(before, after, scans):
-    """The entries that the change adds and removes."""
-    rows = []
-    for what, listed, other in (("added", after, before), ("removed", before, after)):
-        for raw in listed:
-            if raw not in other:
-                rows.append(
-                    f"| {what} | {described(raw, 'id')} | {described(raw, 'path')} "
-                    f"| {described(raw, 'reason')} | {described(raw, 'expires')} "
-                    f"| {covered_by(raw, scans)} |")
-    return sorted(rows)
+    """The entries that the change adds, changes and removes."""
+    def written(raw):
+        return json.dumps(raw, sort_keys=True)
+
+    def identity(raw):
+        if not isinstance(raw, dict):
+            return written(raw)
+        return written([raw.get("id"), raw.get("path"), raw.get("package")])
+
+    added = sorted((raw for raw in after if raw not in before), key=written)
+    removed = sorted((raw for raw in before if raw not in after), key=written)
+    pairs = []
+    for raw in added:
+        old = next((o for o in removed if identity(o) == identity(raw)), None)
+        if old is None:
+            pairs.append(("added", None, raw))
+        else:
+            removed.remove(old)
+            pairs.append(("changed", old, raw))
+    pairs += [("removed", None, raw) for raw in removed]
+
+    def cell(old, raw, field):
+        value = described(raw, field)
+        if old is None or described(old, field) == value:
+            return value
+        return f"{described(old, field)} \u2192 {value}"
+
+    return sorted(
+        f"| {what} | {described(raw, 'id')} | {described(raw, 'path')} "
+        f"| {cell(old, raw, 'reason')} | {cell(old, raw, 'expires')} "
+        f"| {covered_by(raw, scans)} |" for what, old, raw in pairs)
 
 
 # --- main -----------------------------------------------------------------
@@ -392,7 +480,7 @@ def main(work):
 
     problems = list(context["errors"])
     scans = read_scans(work, context["results"], snapshot, problems)
-    if not scans and not problems:
+    if not scans and not problems and not context["not_run"]:
         problems.append("there is no scan result to judge")
 
     accept_errors, notes = [], []
@@ -408,7 +496,7 @@ def main(work):
         baseline_errors.append(f"{context['baseline_path']} is missing or not a valid baseline")
         change = ({}, set())
 
-    accept_rows, baseline_added, baseline_removed, unproven = [], [], [], []
+    accept_rows, baseline_rows, baseline_added, baseline_removed, unproven = [], [], [], [], []
     if snapshot:
         effective = change[0]
     else:
@@ -421,10 +509,13 @@ def main(work):
         if base is None:
             notes.append("There is no baseline to compare with, so every entry counts as added.")
             base = ({}, set())
-        effective, baseline_added, baseline_removed, unproven = judge_baseline(scans, change, base)
+        changed = context["changed_files"]
+        effective, baseline_added, baseline_removed, unproven = judge_baseline(
+            scans, None if changed is None else set(changed), change, base)
 
     rows, totals = judge(scans, entries, effective, snapshot, today)
-    blocking = [r for r in rows["new"] if r["item"]["severity"] in BLOCKING]
+    expired = [r for r in rows["new"] if r["expired"]]
+    blocking = [r for r in rows["new"] if not r["expired"] and r["item"]["severity"] in BLOCKING]
 
     warnings = [
         f"the accept list entry for {e['id']} in {e['path']} matches nothing"
@@ -434,9 +525,9 @@ def main(work):
     # --- the verdict ------------------------------------------------------
     reasons = []
     if blocking:
-        ids = sorted({safe_id(r["item"]["rule"]) for r in blocking})
-        more = f" and {len(ids) - 10} more" if len(ids) > 10 else ""
-        reasons.append(f"new findings that block: {', '.join(ids[:10])}{more}")
+        reasons.append(f"new findings that block: {named(blocking)}")
+    if expired:
+        reasons.append(f"accept entries have expired for: {named(expired)}")
     if accept_errors:
         reasons.append("the accept list is missing or has an invalid entry")
     if baseline_errors:
@@ -474,7 +565,7 @@ def main(work):
             f"Not run, because nothing it reads changed: {md(', '.join(sorted(context['not_run'])))}")
 
     blocks = []
-    failures = sorted(set(problems)) + sorted(accept_errors) + sorted(baseline_errors)
+    failures = sorted(set(problems)) + sorted(set(accept_errors)) + sorted(baseline_errors)
     failures += [f"the baseline adds {key} ({scanner}) without proof that the base has the finding"
                  for scanner, key in unproven]
     if failures:
@@ -486,29 +577,37 @@ def main(work):
                 ["| Change | Id | Path | Reason | Expires | Covers |", "|---|---|---|---|---|---|"]))
         else:
             blocks.append(block("### Accept list: unchanged", []))
-        changed = [f"- added: {md(s)}: {md(k)}" + (f" (x{n})" if n > 1 else "")
-                   for s, k, n in baseline_added]
-        changed += [f"- removed: {md(s)}: {md(k)}" + (f" (x{n})" if n > 1 else "")
-                    for s, k, n in baseline_removed]
-        blocks.append(block("### Baseline changed", changed) if changed
+        baseline_rows = [f"- added: {md(s)}: {md(k)}" + (f" (x{n})" if n > 1 else "")
+                         for s, k, n in baseline_added]
+        baseline_rows += [f"- removed: {md(s)}: {md(k)}" + (f" (x{n})" if n > 1 else "")
+                          for s, k, n in baseline_removed]
+        blocks.append(block("### Baseline changed", baseline_rows) if baseline_rows
                       else block("### Baseline: unchanged", []))
-    blocks.append(finding_table(
-        "New findings", rows["new"], "Blocks",
-        lambda r: "yes" if r["item"]["severity"] in BLOCKING else "no"))
-    if rows["new"]:
-        blocks.append(paste_entries(rows["new"], today, context["accept_path"]))
+    def why(row):
+        if row["expired"]:
+            return f"yes: its acceptance expired on {md(row['expired'])}, so change that entry"
+        return "yes" if row["item"]["severity"] in BLOCKING else "no"
+
+    blocks.append(finding_table("New findings", rows["new"], "Blocks", why))
+    unaccepted = [r for r in rows["new"] if not r["expired"]]
+    if unaccepted:
+        blocks.append(paste_entries(unaccepted, today, context["accept_path"]))
     blocks.append(finding_table(
         "Accepted", rows["accepted"], "Accepted until, and why",
         lambda r: f"{md(r['entry']['expires'])}: {md(r['entry']['reason'])}"))
     blocks.append(finding_table("Existing", rows["existing"]))
+    for name in sorted(scans):
+        if len(scans[name]["examined"]) > LISTED:
+            blocks.append(block(f"### Examined by {md(name)}",
+                                [f"- {line}" for line in examined_lines(scans[name]["examined"])]))
     if warnings or notes:
         blocks.append(block("### Notes", [f"- {md(w)}" for w in sorted(warnings)]
                             + [f"- {md(n)}" for n in notes]))
 
     with open(os.path.join(out, "summary.md"), "w", encoding="utf-8") as handle:
-        handle.write(assemble(header, blocks))
+        handle.write(assemble(header, blocks, SUMMARY_LIMIT))
     with open(os.path.join(out, "comment.md"), "w", encoding="utf-8") as handle:
-        handle.write(assemble([MARKER] + header, blocks))
+        handle.write(assemble([MARKER] + header, blocks, COMMENT_LIMIT))
 
     candidate = {
         "schema": 1,
@@ -539,7 +638,7 @@ def main(work):
             item = row["item"]
             print(plain(f"{status} {item['severity']} {item['rule']} {item['path']}:{item['line']} "
                         f"{item['package']} (x{row['count']}): {item['title']}"))
-    for line in failures + sorted(warnings):
+    for line in failures + sorted(warnings) + accept_rows + baseline_rows:
         print(plain(line))
     print(plain(f"Secrets: {secret['detail']} {secret['url']}"))
     print(f"::{token}::")

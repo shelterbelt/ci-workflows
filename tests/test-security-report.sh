@@ -145,6 +145,7 @@ fi
 answer <"${file}"
 EOF
 
+# shellcheck disable=SC2016 # expanded by the stand-in, not here
 printf '#!/usr/bin/env bash\necho "sleep $*" >>"${CALLS}"\n' >"${TMP}/bin/sleep"
 chmod +x "${TMP}/bin/gh" "${TMP}/bin/sleep"
 

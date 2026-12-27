@@ -5,7 +5,8 @@
 # of the change and needs no checkout.
 #
 # ARTIFACTS      Space-separated names of the artifacts that hold results, such as
-#                security-scan.
+#                security-scan. name:output may be missing only when the job
+#                "changes" succeeded and wrote exactly "false" to that output.
 # NEEDS          toJSON(needs).
 # ACCEPT_FILE    Path of the accept list in the repository.
 # BASELINE_FILE  Path of the baseline in the repository.
@@ -38,6 +39,7 @@ work="$(mktemp -d "${RUNNER_TEMP:?}/security-report.XXXXXX")" || stop "no tempor
 mkdir "$work/results" "$work/out" || stop "no temporary folder"
 : >"$work/errors"
 : >"$work/names"
+: >"$work/not_run"
 
 # A problem makes the verdict red.
 problem() {
@@ -65,23 +67,25 @@ api() {
 repo="${GITHUB_REPOSITORY:?}"
 sha="${GITHUB_SHA:?}"
 
-# --- the jobs this one needs ----------------------------------------------
+# --- the results of the scans ---------------------------------------------
 
+needs_read=false
 if printf '%s' "${NEEDS:-}" | jq -se '
   length == 1
   and (.[0]
        | type == "object"
          and length > 0
          and all(.[]; type == "object" and (.result | type == "string")))' >/dev/null 2>&1; then
-  refused="$(printf '%s' "$NEEDS" | jq -r '
-    to_entries[] | select(.value.result != "success")
-    | "the job \(.key) ended with \(.value.result)"')" || refused='the needed jobs cannot be judged'
-  [ -z "$refused" ] || while IFS= read -r line; do problem "$line"; done <<<"$refused"
+  needs_read=true
 else
   problem "needs is empty or malformed"
 fi
 
-# --- the results of the scans ---------------------------------------------
+# written_false OUTPUT: the job "changes" succeeded and wrote exactly "false".
+written_false() {
+  [ "$needs_read" = true ] && printf '%s' "$NEEDS" | jq -e --arg output "$1" \
+    '.changes.result == "success" and .changes.outputs[$output] == "false"' >/dev/null 2>&1
+}
 
 listing="$(api --paginate "repos/${repo}/actions/runs/${GITHUB_RUN_ID:?}/artifacts?per_page=100" \
   --jq '.artifacts[] | select(.expired | not) | .name')" || {
@@ -89,22 +93,43 @@ listing="$(api --paginate "repos/${repo}/actions/runs/${GITHUB_RUN_ID:?}/artifac
   listing=''
 }
 
+# Whether a result is missing for a reason that "changes" gave.
+excused=false
 read -r -d '' -a scans <<<"${ARTIFACTS:-}" || true
 [ "${#scans[@]}" -gt 0 ] || problem "no scan is named"
 for scan in ${scans[@]+"${scans[@]}"}; do
-  if [[ ! "$scan" =~ ^[A-Za-z0-9._-]+$ ]]; then
+  if [[ ! "$scan" =~ ^[A-Za-z0-9._-]+(:[A-Za-z0-9_-]+)?$ ]]; then
     problem "the name of a scan is not valid"
     continue
   fi
-  if ! grep -q -x -F -- "${scan}" <<<"$listing"; then
-    problem "the result of the scan ${scan} is missing"
+  name="${scan%%:*}"
+  output=''
+  [ "$name" = "$scan" ] || output="${scan#*:}"
+  if ! grep -q -x -F -- "${name}" <<<"$listing"; then
+    if [ -n "$output" ] && written_false "$output"; then
+      excused=true
+      echo "$name" >>"$work/not_run"
+    else
+      problem "the result of the scan ${name} is missing"
+    fi
   elif limited 120 gh run download "$GITHUB_RUN_ID" --repo "$repo" \
-    --name "${scan}" --dir "$work/results/${scan}"; then
-    echo "$scan" >>"$work/names"
+    --name "${name}" --dir "$work/results/${name}"; then
+    echo "$name" >>"$work/names"
   else
-    problem "the result of the scan ${scan} cannot be downloaded"
+    problem "the result of the scan ${name} cannot be downloaded"
   fi
 done
+
+# --- the jobs this one needs ----------------------------------------------
+
+# A skipped job is right only when its result is excused above.
+if [ "$needs_read" = true ]; then
+  refused="$(printf '%s' "$NEEDS" | jq -r --arg excused "$excused" '
+    to_entries[]
+    | select((.value.result == "success" or (.value.result == "skipped" and $excused == "true")) | not)
+    | "the job \(.key) ended with \(.value.result)"')" || refused='the needed jobs cannot be judged'
+  [ -z "$refused" ] || while IFS= read -r line; do problem "$line"; done <<<"$refused"
+fi
 
 # --- what the change is compared with -------------------------------------
 
@@ -244,33 +269,98 @@ judge_pull_request() {
   fi
 }
 
-# A push has no check run of its own unless the same commits went through a pull
-# request. Then the run is on the pushed commit and must cover the whole push.
+# The commits of a push, along the first parents from the pushed commit back to
+# where the branch was. Sets push_count, and push_commits only when the list of
+# GitHub is complete.
+read_push() {
+  push_count=''
+  push_commits=''
+  if [ "${REF_TYPE:-}" = tag ]; then
+    # A tag is judged by its commit.
+    push_count=1
+    push_commits="$sha"
+    return
+  fi
+  is_commit "${BEFORE:-}" || return 0
+  local compared
+  compared="$(api "repos/${repo}/compare/${BEFORE}...${sha}")" || return 0
+  push_count="$(printf '%s' "$compared" | jq -r 'select(.status == "ahead") | .total_commits')" ||
+    push_count=''
+  push_commits="$(printf '%s' "$compared" | jq -r --arg head "$sha" '
+    select(.status == "ahead" and (.commits | length) == .total_commits)
+    | (.commits | map({(.sha): (.parents[0].sha // "")}) | add) as $parent
+    | $head | while($parent[.] != null; $parent[.])')" || push_commits=''
+}
+
+# from_pull_request COMMIT BRANCH: 0 when a pull request merged into the branch
+# names the commit and GitGuardian passed its head; 1 when none is named (yet);
+# 2 when GitGuardian failed the head of each.
+from_pull_request() {
+  local heads head failed=''
+  heads="$(api "repos/${repo}/commits/$1/pulls?per_page=100" |
+    jq -r --arg branch "$2" '.[] | select(.merged_at != null and .base.ref == $branch) | .head.sha')" ||
+    return 1
+  for head in $heads; do
+    read_run "$(newest_run "$head" || echo unreadable)"
+    [ "$run_status" = completed ] || continue
+    [ "$run_conclusion" != success ] || return 0
+    failed="${run_conclusion} ${run_url}"
+  done
+  [ -n "$failed" ] || return 1
+  run_conclusion="${failed%% *}"
+  run_url="${failed#* }"
+  return 2
+}
+
+# A push passes when every commit of it came through a merged pull request that
+# GitGuardian passed, or when GitGuardian passed the pushed commit itself and
+# scanned all of the push.
 judge_push() {
   local readme="https://github.com/${repo%%/*}/ci-workflows#a-push-without-a-pull-request"
-  local count=1 line
-  if [ "${REF_TYPE:-}" = branch ]; then
-    count=''
-    if is_commit "${BEFORE:-}"; then
-      count="$(api "repos/${repo}/compare/${BEFORE}...${sha}?per_page=1" \
-        --jq 'select(.status == "ahead") | .total_commits')" || count=''
+  local branch="${REF_NAME:-}" attempt commit found covered=' ' uncovered
+  [ "${REF_TYPE:-}" != tag ] || branch="${DEFAULT_BRANCH:-}"
+  read_push
+  for ((attempt = 1; attempt <= TRIES; attempt++)); do
+    read_run "$(newest_run "$sha" || echo unreadable)"
+    if [ "$run_status" = completed ] && [ "$run_conclusion" != success ]; then
+      secrets_commits="$run_commits"
+      refused "GitGuardian did not report success" \
+        "GitGuardian ended with ${run_conclusion}. ${run_text:-}" "$run_url"
+      return
     fi
-  fi
-  line="$(newest_run "$sha")" || line=unreadable
-  read_run "$line"
-  if [ "$run_status" = completed ] && [ "$run_conclusion" != success ]; then
-    secrets_commits="$run_commits"
-    refused "GitGuardian did not report success" \
-      "GitGuardian ended with ${run_conclusion}. ${run_text:-}" "$run_url"
-  elif [ "$run_status" = completed ] && [[ "$count" =~ ^[0-9]+$ ]] &&
-    [ -n "$run_commits" ] && [ "$run_commits" -ge "$count" ]; then
-    secrets_commits="$run_commits"
-    passed "GitGuardian reported success for the pushed commit. ${run_text}"
-  else
-    refused "pushed without a pull request, so not checked for secrets" \
-      "Pushed without a pull request, so not checked for secrets. See the section 'A push without a pull request':" \
-      "$readme"
-  fi
+    if [ "$run_status" = completed ] && [[ "$push_count" =~ ^[0-9]+$ ]] &&
+      [ -n "$run_commits" ] && [ "$run_commits" -ge "$push_count" ]; then
+      secrets_commits="$run_commits"
+      passed "GitGuardian reported success for the pushed commit. ${run_text}"
+      return
+    fi
+    uncovered=''
+    for commit in $push_commits; do
+      [[ "$covered" != *" $commit "* ]] || continue
+      found=0
+      from_pull_request "$commit" "$branch" || found=$?
+      if [ "$found" = 2 ]; then
+        refused "GitGuardian did not report success" \
+          "A merged pull request of this push had a GitGuardian result of ${run_conclusion}." "$run_url"
+        return
+      fi
+      # One commit without an answer is enough to try again later.
+      if [ "$found" != 0 ]; then
+        uncovered="$commit"
+        break
+      fi
+      covered+="$commit "
+    done
+    if [ -n "$push_commits" ] && [ -z "$uncovered" ]; then
+      secrets_commits="$push_count"
+      passed "Every commit of the push came through a merged pull request whose head GitGuardian passed."
+      return
+    fi
+    [ "$attempt" -eq "$TRIES" ] || sleep "$WAIT_SECONDS"
+  done
+  refused "pushed without a pull request, so not checked for secrets" \
+    "Pushed without a pull request, so not checked for secrets (or what GitHub answered about the push was incomplete). See the section 'A push without a pull request':" \
+    "$readme"
 }
 
 case "${EVENT:-}" in
@@ -290,6 +380,7 @@ jq -n \
   --arg kind "$kind" \
   --rawfile errors "$work/errors" \
   --rawfile names "$work/names" \
+  --rawfile not_run "$work/not_run" \
   --argjson changed "$changed" \
   --arg accept "$accept_file" \
   --arg baseline "$baseline_file" \
@@ -299,7 +390,7 @@ jq -n \
   --arg url "$secrets_url" \
   --arg commits "$secrets_commits" '
   def lines: split("\n") | map(select(. != ""));
-  {kind: $kind, errors: ($errors | lines), results: ($names | lines), not_run: [],
+  {kind: $kind, errors: ($errors | lines), results: ($names | lines), not_run: ($not_run | lines),
    changed_files: $changed, accept_path: $accept, baseline_path: $baseline,
    secrets: {state: $state, reason: $reason, detail: $detail, url: $url, commits: $commits}}' \
   >"$work/context.json" || stop "what was collected cannot be written"

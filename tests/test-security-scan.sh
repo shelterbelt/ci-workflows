@@ -16,7 +16,6 @@ REPO="${TMP}/run/repo"
 
 checks=0
 failures=0
-log=''
 status=0
 result=''
 
@@ -169,15 +168,15 @@ config() {
 # scan: one run of the script in the repository.
 scan() {
   : >"${TMP}/run/output"
-  log="$(
+  (
     cd "${REPO}" &&
       env PATH="${TMP}/bin:${PATH}" CALLS="${TMP}/run/calls" RELEASE="${TMP}/release" \
         REPORTS="${TMP}/run/reports" SEEN="${TMP}/run/seen" SUM="${SUM:-${SHA256}}" \
         RUNNER_TEMP="${TMP}/run/temp" GITHUB_OUTPUT="${TMP}/run/output" \
         NAME="${NAME:-scan}" EVENT="${EVENT:-pull_request}" REF_TYPE="${REF_TYPE:-branch}" \
         BEFORE="${BEFORE:-}" PR_HEAD_SHA="${PR_HEAD_SHA-${head_of_pr:-}}" \
-        bash "${SCRIPT}" 2>&1
-  )"
+        bash "${SCRIPT}" >/dev/null 2>&1
+  )
   status=$?
   result="$(sed -n 's/^results=//p' "${TMP}/run/output")/trivy.json"
 }
@@ -368,6 +367,7 @@ done
 
 section "the action"
 
+# shellcheck disable=SC2016 # the text is looked for as it is written
 assert "the artifact is named after the scan" grep -q -F 'name: security-${{ inputs.name }}' "${ACTION}"
 assert "the name defaults to scan" grep -q -E '^ +default: scan$' "${ACTION}"
 
