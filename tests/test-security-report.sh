@@ -843,6 +843,7 @@ for before in "${ZERO}" ''; do
   put "git/commits/${M}.json" <<<"${git_parents}"
   BEFORE="${before}" push
   assert "a push with an unknown start is red: '${before:0:8}'" red
+  assert "and does not wait for what cannot come: '${before:0:8}'" not_called "sleep 10"
 done
 
 pushed
