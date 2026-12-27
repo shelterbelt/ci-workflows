@@ -1,0 +1,971 @@
+#!/usr/bin/env bash
+# Runs security-report/report.sh and evaluate.py with stand-ins for gh and
+# sleep, the way the security-report action calls them.
+# Written for bash 3.2 and later. Needs jq and python3.
+# TEST_FORMAT=tap prints TAP instead of the ticked list.
+set -uo pipefail
+
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+SCRIPT="${REPO_ROOT}/security-report/report.sh"
+ACTION="${REPO_ROOT}/security-report/action.yml"
+
+B=1111111111111111111111111111111111111111 # the base
+H=2222222222222222222222222222222222222222 # the head of the pull request
+M=3333333333333333333333333333333333333333 # the merge or pushed commit
+P=4444444444444444444444444444444444444444 # the commit before a push
+C=5555555555555555555555555555555555555555 # the first commit of a push
+S=6666666666666666666666666666666666666666 # a commit on a merged branch
+ZERO=0000000000000000000000000000000000000000
+KEY='package-lock.json|lodash|CVE-1'
+
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/test-security-report.XXXXXX")" || exit 1
+trap 'rm -rf "${TMP}"' EXIT
+API="${TMP}/run/api"
+
+checks=0
+failures=0
+log=''
+status=0
+
+assert() {
+  local description="$1"
+  shift
+  checks=$((checks + 1))
+  if "$@"; then
+    if [ "${TEST_FORMAT:-}" = tap ]; then
+      echo "ok ${checks} - ${description}"
+    else
+      echo "  ✓ ${description}"
+    fi
+  else
+    failures=$((failures + 1))
+    if [ "${TEST_FORMAT:-}" = tap ]; then
+      echo "not ok ${checks} - ${description}"
+    else
+      echo "  ✗ ${description}" >&2
+    fi
+  fi
+}
+
+# section NAME: a heading, which is a comment in TAP.
+section() {
+  if [ "${TEST_FORMAT:-}" = tap ]; then
+    echo "# $1"
+  else
+    echo "$1"
+  fi
+}
+
+[ "${TEST_FORMAT:-}" != tap ] || echo "TAP version 13"
+
+finish() {
+  [ "${TEST_FORMAT:-}" != tap ] || echo "1..${checks}"
+  if [ "${failures}" -gt 0 ]; then
+    echo "${failures} assertion(s) failed" >&2
+    exit 1
+  fi
+  [ "${TEST_FORMAT:-}" = tap ] || echo "All assertions passed."
+}
+
+# --- stand-ins ------------------------------------------------------------
+
+mkdir "${TMP}/bin"
+
+# API is a folder of answers. The filter of --jq is applied with jq, so that the
+# filters of the script are tested too. A file <answer>.delay holding N makes the
+# first N-1 questions come back empty.
+cat >"${TMP}/bin/gh" <<'EOF'
+#!/usr/bin/env bash
+echo "gh $*" >>"${CALLS}"
+if [ "$1 $2" = "run download" ]; then
+  [ -z "${DOWNLOAD_FAILS:-}" ] || exit 1
+  while [ $# -gt 0 ]; do
+    [ "$1" = --name ] && name="$2"
+    [ "$1" = --dir ] && dir="$2"
+    shift
+  done
+  mkdir -p "${dir}"
+  cp -R "${API}/artifacts/${name}/." "${dir}/"
+  exit
+fi
+[ "$1" = api ] || exit 64
+shift
+filter=''
+method=GET
+body=''
+path=''
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --jq) filter="$2"; shift ;;
+    --method) method="$2"; shift ;;
+    -H) shift ;;
+    -F) body="$2"; shift ;;
+    --paginate) ;;
+    *) path="$1" ;;
+  esac
+  shift
+done
+if [ "${method}" != GET ]; then
+  [ -z "${COMMENT_FAILS:-}" ] || { echo "gh: Resource not accessible (HTTP 403)" >&2; exit 1; }
+  echo "${method} ${path}" >>"${API}/written"
+  cp "${body#body=@}" "${API}/comment"
+  exit
+fi
+missing() {
+  echo "gh: Not Found (HTTP 404)" >&2
+  exit 1
+}
+answer() {
+  if [ -n "${filter}" ]; then jq -r -c "${filter}"; else cat; fi
+}
+case "${path}" in
+  */contents/*)
+    ref="${path##*ref=}"
+    file="${path#*/contents/}"
+    cat "${API}/contents/${ref}/${file%%\?*}" 2>/dev/null || missing
+    exit
+    ;;
+esac
+path="${path%%\?*}"
+path="${path#repos/owner/repo/}"
+if [ "${path}" = actions/runs/7/artifacts ]; then
+  [ -z "${LIST_FAILS:-}" ] || exit 1
+  ls "${API}/artifacts" | jq -R . | jq -s '{artifacts: map({name: ., expired: false})}' | answer
+  exit
+fi
+file="${API}/${path}.json"
+if [ -f "${file}.delay" ]; then
+  echo . >>"${file}.asked"
+  if [ "$(wc -l <"${file}.asked")" -lt "$(cat "${file}.delay")" ]; then
+    echo '[]' | answer
+    exit
+  fi
+fi
+[ -f "${file}" ] || missing
+answer <"${file}"
+EOF
+
+printf '#!/usr/bin/env bash\necho "sleep $*" >>"${CALLS}"\n' >"${TMP}/bin/sleep"
+chmod +x "${TMP}/bin/gh" "${TMP}/bin/sleep"
+
+# --- fixtures -------------------------------------------------------------
+
+put() {
+  mkdir -p "$(dirname "${API}/$1")"
+  cat >"${API}/$1"
+}
+
+# finding SEVERITY RULE [PATH] [PACKAGE] [COUNT] [TITLE]
+finding() {
+  jq -cn --arg s "$1" --arg r "$2" --arg p "${3:-package-lock.json}" --arg n "${4-lodash}" \
+    --argjson c "${5:-1}" --arg t "${6:-A title}" \
+    '{rule: $r, also: [], path: $p, package: $n, severity: $s, title: $t, line: 3,
+      key: (if $n == "" then "\($p)|\($r)" else "\($p)|\($n)|\($r)" end), count: $c}'
+}
+
+# results HEAD BASE [FILTER]: the result of the scan "security-scan". HEAD and
+# BASE are findings, one per line; BASE may be the word null.
+results() {
+  local head base=null
+  head="$(jq -cs . <<<"$1")"
+  [ "$2" = null ] || base="$(jq -cs . <<<"$2")"
+  jq -n --argjson h "${head}" --argjson b "${base}" '
+    {schema: 1, scanner: "trivy", covers: "dependencies and configuration", excluded: [],
+     head: {examined: [{path: "package-lock.json", count: 493, unit: "packages"}], findings: $h},
+     base: (if $b == null then null else {examined: [], findings: $b} end),
+     compare: "base", errors: []}' | jq "${3:-.}" | put "artifacts/security-scan/trivy.json"
+}
+
+# entry ID [PATH] [REASON] [EXPIRES]
+entry() {
+  jq -cn --arg i "$1" --arg p "${2:-package-lock.json}" --arg r "${3-Not reachable}" \
+    --arg e "${4:-2027-01-31}" '{id: $i, path: $p, reason: $r, expires: $e}'
+}
+
+# accept COMMIT ENTRY...
+accept() {
+  local sha="$1"
+  shift
+  printf '%s\n' "$@" | jq -s '{schema: 1, accepted: .}' | put "contents/${sha}/.github/security-accept.json"
+}
+
+# baseline COMMIT KEY...
+baseline() {
+  local sha="$1"
+  shift
+  jq -n '{schema: 1, created: "2026-12-01", findings: {trivy: $ARGS.positional}, codeql: []}' \
+    --args "$@" | put "contents/${sha}/.github/security-baseline.json"
+}
+
+# run ID CONCLUSION [COMMITS] [STATUS] [APP]: one check run of GitGuardian.
+run() {
+  jq -cn --argjson id "$1" --arg c "$2" --arg n "${3:-2}" --arg s "${4:-completed}" \
+    --argjson app "${5:-46505}" '
+    {id: $id, status: $s, conclusion: (if $c == "" then null else $c end),
+     html_url: "https://example.invalid/runs/\($id)", app: {id: $app},
+     output: {text: "Commit\(if $n == "1" then "" else "s" end) scanned: **\($n)**\nmore"}}'
+}
+
+# runs COMMIT RUN...
+runs() {
+  local sha="$1"
+  shift
+  printf '%s\n' "$@" | jq -s '{check_runs: .}' | put "commits/${sha}/check-runs.json"
+}
+
+# pull [MERGED_AT] [BASE_BRANCH] [HEAD]: a pull request that names a commit.
+pull() {
+  jq -cn --arg m "${1-2026-12-26T10:00:00Z}" --arg b "${2:-main}" --arg h "${3:-${H}}" \
+    '{number: 7, merged_at: (if $m == "" then null else $m end), base: {ref: $b}, head: {sha: $h}}'
+}
+
+# pulls COMMIT PULL...
+pulls() {
+  local sha="$1"
+  shift
+  printf '%s\n' "$@" | jq -s . | put "commits/${sha}/pulls.json"
+}
+
+# files NAME...: the list of changed files, as the compare answer holds it.
+files() {
+  printf '%s\n' "$@" | jq -R . | jq -s 'map(select(. != "") | {filename: .})'
+}
+
+# A pull request without findings that passes.
+fresh() {
+  rm -rf "${TMP}/run"
+  mkdir -p "${API}/artifacts" "${TMP}/run/temp"
+  : >"${TMP}/run/calls"
+  : >"${TMP}/run/output"
+  : >"${TMP}/run/summary"
+  jq -n --arg b "${B}" --arg h "${H}" '{parents: [{sha: $b}, {sha: $h}]}' | put "git/commits/${M}.json"
+  jq -n --argjson f "$(files package-lock.json)" \
+    '{status: "ahead", total_commits: 2, files: $f}' | put "compare/${B}...${M}.json"
+  jq -n --arg h "${H}" '{head: {sha: $h}}' | put "pulls/7.json"
+  echo '[]' | put "issues/7/comments.json"
+  runs "${H}" "$(run 1 success)"
+  accept "${M}"
+  accept "${B}"
+  baseline "${M}"
+  baseline "${B}"
+  results '' ''
+}
+
+# pushed [TOTAL]: a push of the commits C and M onto P, each from a merged pull
+# request whose head GitGuardian passed.
+pushed() {
+  fresh
+  jq -n --arg p "${P}" --arg c "${C}" --arg m "${M}" --argjson n "${1:-2}" \
+    --argjson f "$(files package-lock.json)" '
+    {status: "ahead", total_commits: $n, files: $f,
+     commits: [{sha: $c, parents: [{sha: $p}]}, {sha: $m, parents: [{sha: $c}]}]}' |
+    put "compare/${P}...${M}.json"
+  accept "${P}"
+  baseline "${P}"
+  pulls "${C}" "$(pull)"
+  pulls "${M}" "$(pull)"
+}
+
+# direct: the same push without any pull request.
+direct() {
+  pushed
+  pulls "${C}"
+  pulls "${M}"
+}
+
+# report: one run of the script. EVENT, NAMES, NEEDS and the like override the
+# pull request defaults.
+report() {
+  : >"${TMP}/run/summary"
+  log="$(
+    env PATH="${TMP}/bin:${PATH}" CALLS="${TMP}/run/calls" API="${API}" \
+      RUNNER_TEMP="${TMP}/run/temp" GITHUB_STEP_SUMMARY="${TMP}/run/summary" \
+      GITHUB_OUTPUT="${TMP}/run/output" GITHUB_REPOSITORY=owner/repo \
+      GITHUB_SHA="${M}" GITHUB_RUN_ID=7 \
+      ARTIFACTS="${NAMES-security-scan}" \
+      NEEDS="${NEEDS-{\"scan\":{\"result\":\"success\",\"outputs\":{\}\}\}}" \
+      ACCEPT_FILE=.github/security-accept.json \
+      BASELINE_FILE=.github/security-baseline.json \
+      GH_TOKEN=token EVENT="${EVENT:-pull_request}" REF_TYPE="${REF_TYPE:-branch}" \
+      REF_NAME="${REF_NAME:-main}" BEFORE="${BEFORE-}" PR_NUMBER=7 PR_HEAD_SHA="${H}" \
+      DEFAULT_BRANCH=main SECURITY_TODAY=2026-12-27 \
+      bash "${SCRIPT}" 2>&1
+  )"
+  status=$?
+}
+
+push() {
+  EVENT=push BEFORE="${BEFORE-${P}}" report
+}
+
+schedule() {
+  EVENT="${1:-schedule}" report
+}
+
+last() {
+  local line="${log##*$'\n'}"
+  printf '%s' "${line}"
+}
+green() {
+  [ "${status}" -eq 0 ] && [ "$(last)" = "security: passed" ]
+}
+red() {
+  [ "${status}" -eq 1 ] && [[ "$(last)" == "security: failed: "* ]]
+}
+red_with() {
+  red && [[ "$(last)" == *"$1"* ]]
+}
+logged() {
+  grep -q -F -- "$1" <<<"${log}"
+}
+summary() {
+  grep -q -F -- "$1" "${TMP}/run/summary"
+}
+no_summary() {
+  ! grep -q -F -- "$1" "${TMP}/run/summary"
+}
+commented() {
+  grep -q -F -- "$1" "${API}/comment"
+}
+called() {
+  grep -q -F -- "$1" "${TMP}/run/calls"
+}
+not_called() {
+  ! grep -q -F -- "$1" "${TMP}/run/calls"
+}
+# row NEW ACCEPTED EXISTING: the counts in the table.
+row() {
+  grep -q -E "^\| trivy: .*\| $1 \| $2 \| $3 \|\$" "${TMP}/run/summary"
+}
+# line_with A B...: one line of the summary holds all of them.
+line_with() {
+  local found
+  found="$(cat "${TMP}/run/summary")"
+  local text
+  for text in "$@"; do
+    found="$(grep -F -- "${text}" <<<"${found}")" || return 1
+  done
+}
+
+HIGH="$(finding high CVE-1)"
+
+# --- new and existing -----------------------------------------------------
+
+section "new and existing findings"
+
+fresh
+report
+assert "a run without findings is green" green
+assert "the summary states how many packages were examined" summary "package-lock.json: 493 packages"
+assert "the summary states how many commits GitGuardian scanned" summary "2 commits scanned"
+
+fresh
+results "${HIGH}" "${HIGH}"
+report
+assert "high in head and base is green" green
+assert "high in head and base is listed as existing" row 0 0 1
+
+fresh
+results "${HIGH}" ''
+report
+assert "high only in head is red and the log names it" red_with CVE-1
+assert "high only in head is listed as new" row 1 0 0
+assert "a new finding comes with an accept entry to paste, 90 days long" summary \
+  '{"id": "CVE-1", "path": "package-lock.json", "package": "lodash", "reason": "", "expires": "2027-03-27"},'
+
+fresh
+results "$(finding unknown CVE-2)" ''
+report
+assert "unknown severity only in head is red" red_with CVE-2
+
+fresh
+results "$(finding medium CVE-3)" ''
+report
+assert "medium only in head is green" green
+assert "medium only in head is listed as new" row 1 0 0
+
+fresh
+results "$(finding high CVE-1 package-lock.json lodash 2)" "${HIGH}"
+report
+assert "the same key twice in head and once in base is red" red
+assert "of the two, one is new and one existing" row 1 0 1
+
+# --- the accept list ------------------------------------------------------
+
+section "the accept list"
+
+fresh
+results "${HIGH}" ''
+accept "${M}" "$(entry CVE-1)"
+report
+assert "accepted with a reason and a future date is green" green
+assert "an accepted finding is listed as accepted, with its reason" line_with CVE-1 "Not reachable" 2027-01-31
+assert "an accepted finding is counted as accepted" row 0 1 0
+
+fresh
+results "${HIGH}" ''
+accept "${M}" "$(entry CVE-1 package-lock.json 'Still open' 2026-12-27)"
+report
+assert "on the day it expires an entry still counts" green
+
+fresh
+results "${HIGH}" ''
+accept "${M}" "$(entry CVE-1 package-lock.json 'Too old' 2026-12-26)"
+report
+assert "the day after, a new finding is red" red
+
+fresh
+results "${HIGH}" "${HIGH}"
+accept "${M}" "$(entry CVE-1 package-lock.json 'Too old' 2026-12-26)"
+report
+assert "an expired entry is red also when the base has the finding" red_with "expired"
+assert "the summary says that the acceptance expired" line_with CVE-1 "expired on 2026-12-26"
+
+fresh
+results "$(finding low CVE-9)" "$(finding low CVE-9)"
+accept "${M}" "$(entry CVE-9 package-lock.json 'Too old' 2026-12-26)"
+report
+assert "an expired entry is red for a low finding too" red
+
+fresh
+results "${HIGH}" null
+accept "${M}" "$(entry CVE-1 package-lock.json 'Too old' 2026-12-26)"
+baseline "${M}" "${KEY}"
+schedule
+assert "an expired entry is red also when the baseline has the finding" red_with "expired"
+
+fresh
+results "$(jq -c '.also = ["GHSA-aaaa"]' <<<"${HIGH}")" ''
+accept "${M}" "$(entry GHSA-aaaa)"
+report
+assert "an entry may name the finding by another of its ids" green
+
+fresh
+results "${HIGH}" ''
+accept "${M}" "$(entry CVE-1 | jq -c '.package = "other"')"
+report
+assert "an entry for another package accepts nothing" red
+
+fresh
+accept "${M}" "$(entry CVE-1 package-lock.json '')"
+report
+assert "an empty reason is red" red_with "accept list"
+assert "an empty reason: the entry is named" line_with "CVE-1" "reason"
+
+fresh
+accept "${M}" "$(entry CVE-1 | jq -c '.until = "2030-01-01"')"
+report
+assert "an unknown field is red" red_with "accept list"
+assert "an unknown field: the entry is named" line_with "CVE-1" "until"
+
+fresh
+accept "${M}" "$(entry CVE-1 package-lock.json 'A date that does not exist' 2026-02-30)"
+report
+assert "a date that does not exist is red" red_with "accept list"
+assert "a date that does not exist: the entry is named" line_with "CVE-1" "YYYY-MM-DD"
+
+fresh
+results "${HIGH}" ''
+accept "${M}" "$(entry CVE-1)" "$(entry CVE-1 package-lock.json 'Once more' 2027-02-28)"
+report
+assert "a duplicate entry is red" red_with "accept list"
+assert "a duplicate entry: the entry is named" line_with "CVE-1" "twice"
+
+fresh
+echo '{"schema":1,"accepted":[' | put "contents/${M}/.github/security-accept.json"
+report
+assert "invalid JSON in the accept list is red" red_with "accept list"
+
+fresh
+accept "${M}" "$(entry CVE-404)"
+accept "${B}" "$(entry CVE-404)"
+report
+assert "an entry that matches nothing is only a warning" green
+assert "the warning names it" line_with "CVE-404" "matches nothing"
+
+# --- changes to the accept list -------------------------------------------
+
+section "changes to the accept list"
+
+fresh
+results "${HIGH}" ''
+accept "${M}" "$(entry CVE-1 package-lock.json 'Accepted here')"
+report
+assert "a pull request may accept its own finding" green
+assert "the summary names the new entry with reason and date" \
+  line_with "| added |" CVE-1 "Accepted here" 2027-01-31
+assert "the comment names it too" commented "| added | CVE-1 | package-lock.json | Accepted here | 2027-01-31 |"
+
+fresh
+results "${HIGH}" "${HIGH}"
+accept "${B}" "$(entry CVE-1 package-lock.json 'Accepted here' 2027-01-15)"
+accept "${M}" "$(entry CVE-1 package-lock.json 'Accepted here' 2027-06-30)"
+report
+assert "a later date is listed with the old and the new date" \
+  line_with "| changed |" CVE-1 2027-01-15 2027-06-30
+
+fresh
+results "${HIGH}" ''
+accept "${B}" "$(entry CVE-1)"
+report
+assert "a removed entry is listed" line_with "| removed |" CVE-1
+assert "and its finding is red when it is new" red
+
+fresh
+accept "${M}" "$(entry CVE-404)"
+accept "${B}" "$(entry CVE-404)"
+report
+assert "no difference is said to be none" summary "Accept list: unchanged"
+
+fresh
+rm "${API}/contents/${B}/.github/security-accept.json"
+accept "${M}" "$(entry CVE-404)" "$(entry CVE-405)"
+report
+assert "without a list in the base every entry counts as added" line_with "| added |" CVE-404
+assert "also the second" line_with "| added |" CVE-405
+
+fresh
+results "${HIGH}" ''
+accept "${B}" "$(entry CVE-1)"
+report
+assert "an entry that only the base has accepts nothing" red_with CVE-1
+
+# --- the baseline ---------------------------------------------------------
+
+section "the baseline"
+
+fresh
+results "${HIGH}" ''
+baseline "${M}" "${KEY}"
+report
+assert "a new finding cannot be hidden in the baseline" red_with "without proof"
+assert "the entry is named" line_with "${KEY//|/\\|}" "without proof"
+
+pushed
+results "${HIGH}" ''
+baseline "${M}" "${KEY}"
+push
+assert "nor by a push" red_with "without proof"
+
+fresh
+results "${HIGH}" "${HIGH}"
+baseline "${M}" "${KEY}"
+report
+assert "an added entry whose finding the base has is green" green
+assert "and is listed as added" line_with "added:" CVE-1
+
+NOBASE='.compare = "baseline" | .base = null'
+
+fresh
+results "$(finding high CVE-1 app/code.swift '')" null "${NOBASE}"
+baseline "${M}" 'app/code.swift|CVE-1'
+report
+assert "without a base result, an entry for an untouched file is green" green
+
+fresh
+results "$(finding high CVE-1 app/code.swift '')" null "${NOBASE}"
+baseline "${M}" 'app/code.swift|CVE-1'
+jq -n --argjson f "$(files app/code.swift)" '{status: "ahead", total_commits: 1, files: $f}' |
+  put "compare/${B}...${M}.json"
+report
+assert "without a base result, an entry for a touched file is red" red_with "without proof"
+
+fresh
+results "$(finding high CVE-1 app/code.swift '')" null "${NOBASE}"
+baseline "${M}" 'app/code.swift|CVE-1'
+jq -n --argjson f "$(jq -n '[range(300) | {filename: "f\(.)"}]')" \
+  '{status: "ahead", total_commits: 1, files: $f}' | put "compare/${B}...${M}.json"
+report
+assert "without a base result and with a cut list of files it is red" red_with "without proof"
+
+fresh
+results "${HIGH}" "${HIGH}"
+baseline "${M}" "${KEY}"
+rm "${API}/contents/${B}/.github/security-baseline.json"
+report
+assert "without a baseline in the base, a proven entry is green" green
+
+fresh
+results "${HIGH}" ''
+baseline "${M}" "${KEY}"
+rm "${API}/contents/${B}/.github/security-baseline.json"
+report
+assert "without a baseline in the base, an unproven entry is red" red_with "without proof"
+
+fresh
+baseline "${B}" "${KEY}"
+report
+assert "a removed entry is listed" line_with "removed:" CVE-1
+
+fresh
+rm "${API}/contents/${M}/.github/security-baseline.json"
+report
+assert "a change without a baseline is red" red_with "baseline is missing"
+
+# --- schedule and manual run ----------------------------------------------
+
+section "schedule and manual run"
+
+for event in schedule workflow_dispatch; do
+  fresh
+  results "${HIGH}" null
+  baseline "${M}" "${KEY}"
+  schedule "${event}"
+  assert "${event}: a finding of the baseline is green" green
+  assert "${event}: and listed as existing" row 0 0 1
+
+  fresh
+  results "$(finding high CVE-1 package-lock.json lodash 2)" null
+  baseline "${M}" "${KEY}"
+  schedule "${event}"
+  assert "${event}: one finding more is red" red_with CVE-1
+
+  fresh
+  results "${HIGH}" null
+  rm "${API}/contents/${M}/.github/security-baseline.json"
+  schedule "${event}"
+  assert "${event}: without a baseline file it is red" red_with "baseline is missing"
+done
+
+assert "GitGuardian is not asked outside pull requests and pushes" not_called check-runs
+assert "the report says where secrets are checked" summary "Secrets are not checked by this run"
+
+# --- what is missing or broken --------------------------------------------
+
+section "missing and broken results"
+
+fresh
+rm -rf "${API}/artifacts/security-scan"
+report
+assert "a missing artifact is red" red
+
+fresh
+echo '{"schema": 1' | put "artifacts/security-scan/trivy.json"
+report
+assert "an unreadable result is red" red
+
+fresh
+echo '{"schema": 1, "scanner": "trivy"}' | put "artifacts/security-scan/trivy.json"
+report
+assert "an incomplete result is red" red
+
+fresh
+results '' '' '.errors = ["the database could not be downloaded"]'
+report
+assert "a result with errors is red" red
+assert "the error is listed" summary "the database could not be downloaded"
+
+fresh
+results '' null
+report
+assert "no base on a pull request is red" red
+
+fresh
+results '' null '.compare = "baseline"'
+report
+assert "no base is right for a scan that compares with the baseline" green
+
+fresh
+DOWNLOAD_FAILS=1 report
+assert "a failed download is red" red
+
+fresh
+LIST_FAILS=1 report
+assert "a failed listing of the artifacts is red" red
+
+fresh
+NAMES='' report
+assert "no scan named is red" red
+
+fresh
+results '' ''
+cp -R "${API}/artifacts/security-scan" "${API}/artifacts/security-xcode"
+NAMES='security-scan security-xcode' report
+assert "artifacts are named in full, and several are read" green
+
+fresh
+NEEDS='{"changes":{"result":"success","outputs":{"build":"false"}},"scan":{"result":"success","outputs":{}},"xcode":{"result":"skipped","outputs":{}}}' \
+  NAMES='security-scan security-xcode:build' report
+assert "name:output may be missing when changes wrote false" green
+assert "and is listed as not run" summary "security-xcode"
+
+fresh
+NEEDS='{"changes":{"result":"success","outputs":{"build":"true"}},"scan":{"result":"success","outputs":{}}}' \
+  NAMES='security-scan security-xcode:build' report
+assert "name:output missing is red when changes wrote true" red
+
+fresh
+NEEDS='{"changes":{"result":"failure","outputs":{"build":"false"}},"scan":{"result":"success","outputs":{}}}' \
+  NAMES='security-scan security-xcode:build' report
+assert "name:output missing is red when changes failed" red
+
+fresh
+NEEDS='{"changes":{"result":"success","outputs":{}},"scan":{"result":"success","outputs":{}}}' \
+  NAMES='security-scan security-xcode:build' report
+assert "name:output missing is red when the output is not there" red
+
+fresh
+NAMES='security-scan security-xcode:build' report
+assert "name:output missing is red without a job changes" red
+
+fresh
+results "${HIGH}" ''
+NEEDS='{"changes":{"result":"success","outputs":{"build":"false"}},"scan":{"result":"success","outputs":{}}}' \
+  NAMES='security-scan:build' report
+assert "an artifact that is there is judged also when it could be missing" red_with CVE-1
+
+fresh
+NEEDS='{"scan":{"result":"failure","outputs":{}}}' report
+assert "a needed job that failed is red" red
+
+fresh
+NEEDS='{"scan":{"result":"cancelled","outputs":{}}}' report
+assert "a needed job that was cancelled is red" red
+
+fresh
+NEEDS='{"scan":{"result":"success","outputs":{}},"xcode":{"result":"skipped","outputs":{}}}' report
+assert "a skipped job is red when nothing explains it" red
+
+for broken in '' 'not json' '{}' '[]' '{"scan":{}}'; do
+  fresh
+  NEEDS="${broken}" report
+  assert "needs that cannot be read is red: '${broken}'" red
+done
+
+# --- GitGuardian on a pull request ----------------------------------------
+
+section "GitGuardian on a pull request"
+
+fresh
+runs "${H}" "$(run 1 success 1)"
+report
+assert "success is green" green
+assert "a single commit is counted" summary "1 commits scanned"
+
+for conclusion in failure neutral cancelled timed_out skipped; do
+  fresh
+  runs "${H}" "$(run 1 "${conclusion}")"
+  report
+  assert "${conclusion} is red" red_with GitGuardian
+  assert "${conclusion} comes with the link" summary "https://example.invalid/runs/1"
+done
+
+fresh
+runs "${H}"
+report
+assert "no run for the head commit is red" red_with GitGuardian
+assert "it asked 30 times before giving up" test "$(grep -c '^sleep 10' "${TMP}/run/calls")" -eq 29
+
+fresh
+rm "${API}/commits/${H}/check-runs.json"
+runs "${B}" "$(run 1 success)"
+report
+assert "a result for an older commit does not count" red_with GitGuardian
+
+fresh
+runs "${H}" "$(run 1 success)" "$(run 2 failure)"
+report
+assert "of two runs the newest decides: failure" red_with GitGuardian
+
+fresh
+runs "${H}" "$(run 2 success)" "$(run 1 failure)"
+report
+assert "of two runs the newest decides: success" green
+
+fresh
+runs "${H}" "$(run 1 '' 2 in_progress)"
+report
+assert "a run that does not finish is red" red_with GitGuardian
+
+fresh
+runs "${H}" "$(run 1 success 2 completed 999)"
+report
+assert "a run of another app does not count" red_with GitGuardian
+
+# --- GitGuardian on a push ------------------------------------------------
+
+section "GitGuardian on a push that was merged"
+
+pushed
+push
+assert "every commit from a merged pull request with a passed head is green" green
+assert "the summary states the commits of the push" summary "2 commits scanned"
+
+pushed
+pulls "${C}"
+push
+assert "one commit of several without a pull request is red" red_with "pushed without a pull request"
+assert "the message names the README section" summary "ci-workflows#a-push-without-a-pull-request"
+
+pushed
+runs "${H}" "$(run 9 failure)"
+push
+assert "a pull request merged although it failed is red" red_with "GitGuardian did not report success"
+assert "with the link to what GitGuardian found" summary "https://example.invalid/runs/9"
+
+pushed
+pulls "${C}" "$(pull '')"
+push
+assert "a pull request that was only closed is red" red_with "pushed without a pull request"
+
+pushed
+pulls "${C}" "$(pull 2026-12-26T10:00:00Z other)"
+push
+assert "a pull request merged into another branch is red" red_with "pushed without a pull request"
+
+pushed
+jq -n --arg p "${P}" --arg s "${S}" --arg m "${M}" --argjson f "$(files package-lock.json)" '
+  {status: "ahead", total_commits: 2, files: $f,
+   commits: [{sha: $s, parents: [{sha: $p}]}, {sha: $m, parents: [{sha: $p}, {sha: $s}]}]}' |
+  put "compare/${P}...${M}.json"
+push
+assert "a merged branch is covered by the pull request of its merge commit" green
+assert "its own commits are not asked about" not_called "commits/${S}/pulls"
+
+pushed
+echo 3 >"${API}/commits/${C}/pulls.json.delay"
+push
+assert "a record that appears on the third try is green" green
+
+pushed
+rm "${API}/commits/${C}/pulls.json"
+push
+assert "an unreadable answer is red" red
+
+pushed 300
+push
+assert "a cut-off list of commits is red" red
+
+for before in "${ZERO}" ''; do
+  pushed
+  git_parents="$(jq -n --arg p "${P}" '{parents: [{sha: $p}]}')"
+  put "git/commits/${M}.json" <<<"${git_parents}"
+  BEFORE="${before}" push
+  assert "a push with an unknown start is red: '${before:0:8}'" red
+done
+
+pushed
+EVENT=push REF_TYPE=tag REF_NAME=v1.0.0 report
+assert "a tag is judged by its commit" green
+
+section "GitGuardian on a push without a pull request"
+
+direct
+push
+assert "without a pull request and without a run it is red" red_with "pushed without a pull request"
+
+direct
+runs "${M}" "$(run 3 success 2)"
+push
+assert "a run on the commit that scanned all of the push is green" green
+
+direct
+runs "${M}" "$(run 3 success 1)"
+push
+assert "a run that scanned fewer commits than the push has is red" red
+
+direct
+runs "${M}" "$(run 3 failure)"
+push
+assert "a failed run on the commit is red" red_with "GitGuardian did not report success"
+assert "with its link" summary "https://example.invalid/runs/3"
+
+# --- order, escaping and size ---------------------------------------------
+
+section "order, escaping and size"
+
+A="$(finding high CVE-7 b/package-lock.json left 1 'Seven')"
+Z="$(finding medium CVE-8 a/package-lock.json right 1 'Eight')"
+fresh
+results "${A}
+${Z}
+${HIGH}" "${HIGH}"
+accept "${M}" "$(entry CVE-7 b/package-lock.json)" "$(entry CVE-404)"
+baseline "${M}" "${KEY}"
+report
+cp "${TMP}/run/summary" "${TMP}/first-summary"
+cp "${API}/comment" "${TMP}/first-comment"
+first="$(last)"
+fresh
+results "${HIGH}
+${Z}
+${A}" "${HIGH}"
+accept "${M}" "$(entry CVE-404)" "$(entry CVE-7 b/package-lock.json)"
+baseline "${M}" "${KEY}"
+report
+assert "shuffled input gives the same summary byte for byte" cmp -s "${TMP}/first-summary" "${TMP}/run/summary"
+assert "and the same comment" cmp -s "${TMP}/first-comment" "${API}/comment"
+assert "and the same verdict" test "$(last)" = "${first}"
+
+columns() {
+  grep -F -- "$1" "${TMP}/run/summary" | head -n 1 | sed 's/\\.//g' | tr -cd '|' | wc -c | tr -d ' '
+}
+outside_commands() {
+  awk -v word="$1" '
+    /^::stop-commands::/ { token = "::" substr($0, 18) "::"; inside = 1; next }
+    inside && $0 == token { inside = 0; next }
+    !inside && index($0, word) { found = 1 }
+    END { exit found }' <<<"${log}"
+}
+HOSTILE="$(printf 'a | b ` <img src=x> @octocat www.example.com\n::error::boom')"
+fresh
+results "$(finding high CVE-1 'x|y/package-lock.json' lodash 1 "${HOSTILE}")" ''
+report
+assert "a hostile title does not change the table" test "$(columns '| high | CVE-1')" -eq 7
+assert "it carries no HTML" no_summary "<img"
+assert "it mentions nobody" no_summary "@octocat"
+assert "it starts no workflow command" outside_commands boom
+assert "no line of the log starts with its command" test -z "$(grep '^::error::boom' <<<"${log}")"
+
+fresh
+results '' '' '.head.findings = [range(4000) | {rule: "CVE-\(1000 + .)", also: [], path: "package-lock.json",
+  package: "p\(.)", severity: "high", title: ("long " * 30), line: 1,
+  key: "package-lock.json|p\(.)|CVE-\(1000 + .)", count: 1}]'
+report
+assert "many findings keep their verdict" red
+assert "the summary stays within its limit" test "$(wc -c <"${TMP}/run/summary")" -lt 1000000
+assert "the comment stays within its limit" test "$(wc -c <"${API}/comment")" -lt 65000
+assert "the summary says how many are left out" grep -q -E '[0-9]+ more are left out' "${TMP}/run/summary"
+assert "the comment says it too" grep -q -E '[0-9]+ more are left out' "${API}/comment"
+assert "the log still lists the last one" logged CVE-4999
+
+# --- the comment ----------------------------------------------------------
+
+section "the comment"
+
+fresh
+report
+assert "the first run writes the comment" grep -q -F "POST repos/owner/repo/issues/7/comments" "${API}/written"
+assert "it starts with its marker" test "$(head -n 1 "${API}/comment")" = "<!-- security-report -->"
+assert "the baseline candidate is handed over" grep -q '^candidate=' "${TMP}/run/output"
+
+fresh
+jq -n '[{id: 5, user: {login: "someone"}, body: "<!-- security-report -->"},
+        {id: 6, user: {login: "github-actions[bot]"}, body: "<!-- security-report -->\nold"}]' |
+  put "issues/7/comments.json"
+report
+assert "a later run updates the same comment" grep -q -F "PATCH repos/owner/repo/issues/comments/6" "${API}/written"
+
+fresh
+COMMENT_FAILS=1 report
+assert "a comment that is refused leaves the verdict green" green
+assert "and warns" logged "::warning::security-report: the comment cannot be written"
+
+fresh
+results "${HIGH}" ''
+COMMENT_FAILS=1 report
+assert "and leaves a red verdict red" red_with CVE-1
+
+fresh
+jq -n --arg h "${S}" '{head: {sha: $h}}' | put "pulls/7.json"
+report
+assert "a head that is no longer current leaves the comment alone" test ! -e "${API}/written"
+
+# --- the action -----------------------------------------------------------
+
+section "the action"
+
+assert "a caller cannot set the date" grep -q -E "^ +SECURITY_TODAY: ''$" "${ACTION}"
+assert "the artifacts default to the one of security-scan" grep -q -E '^ +default: security-scan$' "${ACTION}"
+
+finish
