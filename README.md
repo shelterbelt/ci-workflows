@@ -1,6 +1,6 @@
 # ci-workflows
 
-Shared GitHub Actions building blocks. Six composite actions:
+Shared GitHub Actions building blocks. Seven composite actions:
 
 | Action | What it does |
 |---|---|
@@ -10,6 +10,7 @@ Shared GitHub Actions building blocks. Six composite actions:
 | `test-count` | States how many tests ran and how many were skipped |
 | `coverage` | Shows the coverage of a run, without ever failing it |
 | `shellcheck` | Checks the shell scripts of a repository for errors |
+| `go-test` | Tests one or more Go modules and shows only the failures |
 
 ## Referencing these actions
 
@@ -285,14 +286,79 @@ cannot pass, and so is an image that cannot be pulled after three tries.
       - uses: shelterbelt/ci-workflows/shellcheck@v1
 ```
 
+## go-test
+
+Runs `go test -json ./...` with a coverage profile in each module it is given.
+The log shows the output of the failing tests and the build errors only. Every
+module is tested, also after one has failed, and the step is red when any of them
+failed. A module without tests passes.
+
+| Input | Required | Meaning |
+|---|---|---|
+| `modules` | yes | One folder or pattern per line, relative to the repository root, such as `cli` or `modules/*/`. Each matching folder must hold a `go.mod` |
+
+For a module in a folder named `<name>` it leaves two files:
+
+| File | Content |
+|---|---|
+| `$RUNNER_TEMP/tests/<name>.json` | The events of `go test -json`, which `test-count` reads in format `go` |
+| `$RUNNER_TEMP/coverage/<name>.out` | The coverage profile, to upload for `coverage` |
+
+It tests nothing and fails when the list is empty, a line matches no folder, a
+folder has no `go.mod` or lies outside the repository, or two modules have the
+same folder name, because one report would replace the other. For the same reason
+call it once in a job, with all the modules.
+
+It does not set up Go. The caller does, and sets `GOWORK` for the whole job when
+it needs it.
+
+```yaml
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      GOWORK: 'off'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.26.x'
+      - id: test
+        uses: shelterbelt/ci-workflows/go-test@v1
+        with:
+          modules: |
+            cli
+            modules/*/
+      - if: ${{ !cancelled() }}
+        uses: shelterbelt/ci-workflows/test-count@v1
+        with:
+          format: go
+          path: ${{ runner.temp }}/tests/*.json
+          outcome: ${{ steps.test.outcome }}
+          label: go
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-go
+          path: ${{ runner.temp }}/coverage/
+          if-no-files-found: ignore
+          retention-days: 1
+```
+
 ## Working on this repository
 
 ```bash
 for t in tests/test-*.sh; do bash "$t" || break; done
 ```
 
-The workflow also runs the actions that work on Linux, `actionlint` and
-`zizmor`. Its own `ci-ok` does not use `./gate`, so that a broken gate cannot
+The workflow runs these tests, `actionlint` and `zizmor`. It also runs the
+actions that work on Linux the way a caller would: `shellcheck` on the scripts of
+this repository, and `go-test` on a small module it makes, counted with
+`test-count`. Its own `ci-ok` does not use `./gate`, so that a broken gate cannot
 approve itself. `xcode-coverage` is tested with a stand-in for `xcrun`; a real
 run is proven by a caller before the tag moves.
 
