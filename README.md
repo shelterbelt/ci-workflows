@@ -1,6 +1,6 @@
 # ci-workflows
 
-Shared GitHub Actions building blocks. Five composite actions:
+Shared GitHub Actions building blocks. Seven composite actions:
 
 | Action | What it does |
 |---|---|
@@ -9,6 +9,8 @@ Shared GitHub Actions building blocks. Five composite actions:
 | `xcode-coverage` | Turns the coverage of an Xcode test run into a file that `coverage` reads |
 | `test-count` | States how many tests ran and how many were skipped |
 | `coverage` | Shows the coverage of a run, without ever failing it |
+| `shellcheck` | Checks the shell scripts of a repository for errors |
+| `go-test` | Tests one or more Go modules and shows only the failures |
 
 ## Referencing these actions
 
@@ -78,12 +80,25 @@ no changed files, and a pattern that is empty, invalid or matches everything.
 Renames count on both sides, so moving a source file into a skipped path still
 builds.
 
+After a push to a branch there is one condition more: the build is skipped only
+when the previous push to that branch has a green run of the same workflow. A
+run of that push that is still going, was cancelled, failed or does not exist
+means `true`, so a green check on a documentation push rests on a run before it
+that passed. A commit that got no push run of its own, such as a merge made with
+`GITHUB_TOKEN`, does not count as passed. Pull requests are compared with their
+base as before.
+
+To read those runs the job needs `actions: read` besides `contents: read`.
+Without it the action cannot ask, and a push always builds.
+
 ```yaml
   changes:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       contents: read
+      # Reads the runs of the previous push. Without it, a push always builds.
+      actions: read
     outputs:
       build: ${{ steps.changes.outputs.build }}
     steps:
@@ -243,14 +258,107 @@ pull request from a fork that cannot be commented on, is only a warning.
 Collecting the files is stopped after 150 seconds and octocov after 90, so a
 stall is a warning too, before the job's own limit of five minutes.
 
+## shellcheck
+
+Runs [shellcheck](https://www.shellcheck.net) over the shell scripts of the
+repository, from a pinned image in a container without network that only reads
+the files. It takes no input.
+
+It checks every tracked `*.sh` file and every tracked file whose first line names
+`sh` or `bash`, with or without `env`. Scripts for zsh or another language are
+left out unless their name ends in `.sh`, and so are untracked files and links to
+folders. The log states how many files it took: `Shell files checked: 12`.
+
+Only findings of the level `error` turn it red; warnings and notes do not. Finding
+no shell file at all is also a failure, so that a check that looked at nothing
+cannot pass, and so is an image that cannot be pulled after three tries.
+
+```yaml
+  shell:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: shelterbelt/ci-workflows/shellcheck@v1
+```
+
+## go-test
+
+Runs `go test -json ./...` with a coverage profile in each module it is given.
+The log shows the output of the failing tests and the build errors only. Every
+module is tested, also after one has failed, and the step is red when any of them
+failed. A module without tests passes.
+
+| Input | Required | Meaning |
+|---|---|---|
+| `modules` | yes | One folder or pattern per line, relative to the repository root, such as `cli` or `modules/*/`. Each matching folder must hold a `go.mod` |
+
+For a module in a folder named `<name>` it leaves two files:
+
+| File | Content |
+|---|---|
+| `$RUNNER_TEMP/tests/<name>.json` | The events of `go test -json`, which `test-count` reads in format `go` |
+| `$RUNNER_TEMP/coverage/<name>.out` | The coverage profile, to upload for `coverage` |
+
+It tests nothing and fails when the list is empty, a line matches no folder, a
+folder has no `go.mod` or lies outside the repository, or two modules have the
+same folder name, because one report would replace the other. For the same reason
+call it once in a job, with all the modules.
+
+It does not set up Go. The caller does, and sets `GOWORK` for the whole job when
+it needs it.
+
+```yaml
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      GOWORK: 'off'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.26.x'
+      - id: test
+        uses: shelterbelt/ci-workflows/go-test@v1
+        with:
+          modules: |
+            cli
+            modules/*/
+      - if: ${{ !cancelled() }}
+        uses: shelterbelt/ci-workflows/test-count@v1
+        with:
+          format: go
+          path: ${{ runner.temp }}/tests/*.json
+          outcome: ${{ steps.test.outcome }}
+          label: go
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-go
+          path: ${{ runner.temp }}/coverage/
+          if-no-files-found: ignore
+          retention-days: 1
+```
+
 ## Working on this repository
 
 ```bash
 for t in tests/test-*.sh; do bash "$t" || break; done
 ```
 
-The workflow also runs the actions that work on Linux, `actionlint` and
-`zizmor`. Its own `ci-ok` does not use `./gate`, so that a broken gate cannot
+The workflow runs these tests, `actionlint` and `zizmor`. It also runs the
+actions that work on Linux the way a caller would: `shellcheck` on the scripts of
+this repository, and `go-test` on a small module it makes, counted with
+`test-count`. Its own `ci-ok` does not use `./gate`, so that a broken gate cannot
 approve itself. `xcode-coverage` is tested with a stand-in for `xcrun`; a real
 run is proven by a caller before the tag moves.
 

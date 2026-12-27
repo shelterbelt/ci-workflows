@@ -87,6 +87,29 @@ jobs:
         uses: ./coverage
         with:
           pattern: no-such-artifact-*
+      - name: Run shellcheck
+        uses: ./shellcheck
+      - name: Make a small Go module
+        run: |
+          mkdir smoke-module
+          printf 'module example.com/smoke\n\ngo 1.22\n' >smoke-module/go.mod
+          printf 'package smoke\n\nimport "testing"\n\nfunc TestSmoke(t *testing.T) {}\n' >smoke-module/smoke_test.go
+      - name: Run go-test
+        id: go-test
+        uses: ./go-test
+        with:
+          modules: smoke-module
+      - name: Count the Go tests
+        uses: ./test-count
+        with:
+          format: go
+          path: ${{ runner.temp }}/tests/smoke-module.json
+          outcome: ${{ steps.go-test.outcome }}
+          label: go-test
+      - name: go-test left a report of the test and a coverage file
+        run: |
+          jq -es 'any(.[]; .Action == "pass" and .Test == "TestSmoke")' "$RUNNER_TEMP/tests/smoke-module.json"
+          [ -s "$RUNNER_TEMP/coverage/smoke-module.out" ]
 
   lint:
     runs-on: ubuntu-24.04

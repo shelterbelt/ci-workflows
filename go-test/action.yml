@@ -1,0 +1,15 @@
+name: go-test
+description: Tests one or more Go modules, writes their reports and coverage files and prints only the failures
+
+inputs:
+  modules:
+    description: Folders or patterns of Go modules, one per line, relative to the repository root
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        MODULES: ${{ inputs.modules }}
+      run: bash "$GITHUB_ACTION_PATH/go-test.sh"
