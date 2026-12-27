@@ -1,0 +1,55 @@
+name: security-report
+description: One verdict over the scans of a run and GitGuardian's result, shown in the run summary and one pull request comment
+
+inputs:
+  artifacts:
+    description: Space-separated names of the scans, as given to security-scan
+    required: false
+    default: scan
+  needs:
+    description: The needs context of the calling job, converted with toJSON
+    required: true
+  accept-file:
+    description: Path of the accept list in the repository
+    required: false
+    default: .github/security-accept.json
+  baseline-file:
+    description: Path of the baseline in the repository
+    required: false
+    default: .github/security-baseline.json
+  github-token:
+    description: Token that reads the run, the repository and the check runs, and writes the comment
+    required: false
+    default: ${{ github.token }}
+
+runs:
+  using: composite
+  steps:
+    - id: report
+      shell: bash
+      env:
+        ARTIFACTS: ${{ inputs.artifacts }}
+        NEEDS: ${{ inputs.needs }}
+        ACCEPT_FILE: ${{ inputs.accept-file }}
+        BASELINE_FILE: ${{ inputs.baseline-file }}
+        GH_TOKEN: ${{ inputs.github-token }}
+        EVENT: ${{ github.event_name }}
+        REF_TYPE: ${{ github.ref_type }}
+        REF_NAME: ${{ github.ref_name }}
+        BEFORE: ${{ github.event.before }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        # Only tests set the date. Set here, so that a caller cannot.
+        SECURITY_TODAY: ''
+      run: bash "$GITHUB_ACTION_PATH/report.sh"
+    # What the baseline would be now. A person copies it in through a pull
+    # request; nothing does so by itself.
+    - if: ${{ !cancelled() && steps.report.outputs.candidate != '' }}
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: baseline-candidate
+        path: ${{ steps.report.outputs.candidate }}
+        if-no-files-found: ignore
+        overwrite: true
+        retention-days: 7

@@ -1,0 +1,549 @@
+"""Decides which findings are new, accepted or existing, and writes the verdict,
+the run summary, the pull request comment and the baseline candidate.
+
+    python3 -I evaluate.py WORKDIR
+
+WORKDIR holds what report.sh collected:
+    context.json                     event, problems, changed files, secrets
+    results/<scan>/*.json            the result files of the scans
+    accept.change, accept.base       the accept list on both sides
+    baseline.change, baseline.base   the baseline on both sides
+and gets the folder out/ with summary.md, comment.md, baseline-candidate.json
+and verdict. A file that is missing was missing or unreadable.
+
+SECURITY_TODAY (YYYY-MM-DD) sets the date in tests; the action leaves it empty.
+Everything that cannot be read is a failure.
+"""
+
+import datetime
+import glob
+import json
+import os
+import re
+import secrets
+import sys
+from collections import Counter
+
+BLOCKING = ("critical", "high", "unknown")
+RANK = {"critical": 0, "high": 1, "unknown": 2, "medium": 3, "low": 4}
+MARKER = "<!-- security-report -->"
+DAYS = 90
+
+
+# --- reading --------------------------------------------------------------
+
+def strict_json(path):
+    def pairs(items):
+        if len({key for key, _ in items}) != len(items):
+            raise ValueError("a key appears twice")
+        return dict(items)
+
+    with open(path, encoding="utf-8") as handle:
+        return json.load(handle, object_pairs_hook=pairs)
+
+
+def is_text(value, empty=False):
+    return isinstance(value, str) and (empty or bool(value.strip()))
+
+
+def is_count(value):
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def check(condition):
+    if not condition:
+        raise ValueError("not a result")
+
+
+def read_side(side):
+    for entry in side["examined"]:
+        check(is_text(entry["path"]) and is_count(entry["count"]) and is_text(entry["unit"]))
+    for item in side["findings"]:
+        check(is_text(item["rule"]) and is_text(item["key"]) and is_text(item["path"]))
+        check(is_text(item["package"], True) and is_text(item["title"], True))
+        check(isinstance(item["severity"], str) and is_count(item["line"]))
+        check(is_count(item["count"]) and item["count"] > 0)
+        check(all(is_text(a) for a in item["also"]))
+        if item["severity"] not in RANK:
+            item["severity"] = "unknown"
+    return side
+
+
+def read_result(path):
+    result = strict_json(path)
+    check(result["schema"] == 1 and is_text(result["scanner"]) and is_text(result["covers"]))
+    check(result["compare"] in ("base", "baseline"))
+    check(all(is_text(e) for e in result["errors"]))
+    check(all(is_text(e) for e in result["excluded"]))
+    read_side(result["head"])
+    if result["base"] is not None:
+        read_side(result["base"])
+    return result
+
+
+def merge(found, item):
+    """Adds one finding of a result to those with the same key."""
+    old = found.get(item["key"])
+    if old is None:
+        found[item["key"]] = dict(item, also=sorted(item["also"]))
+        return
+    old["count"] += item["count"]
+    if RANK[item["severity"]] < RANK[old["severity"]]:
+        old["severity"] = item["severity"]
+    old["line"] = min(old["line"], item["line"])
+    old["title"] = min(old["title"], item["title"])
+    old["also"] = sorted(set(old["also"]) | set(item["also"]))
+
+
+def read_scans(work, names, snapshot, problems):
+    scans = {}
+    for name in sorted(names):
+        paths = sorted(glob.glob(os.path.join(glob.escape(work), "results", glob.escape(name), "*.json")))
+        if not paths:
+            problems.append(f"the scan {name} holds no result file")
+        for path in paths:
+            try:
+                result = read_result(path)
+            except (OSError, ValueError, KeyError, TypeError):
+                problems.append(f"the result of the scan {name} cannot be read")
+                continue
+            scan = scans.setdefault(result["scanner"], {
+                "covers": set(), "examined": [], "excluded": set(), "head": {},
+                "base": Counter(), "has_base": True, "compare": "base"})
+            scan["covers"].add(result["covers"])
+            scan["examined"] += result["head"]["examined"]
+            scan["excluded"] |= set(result["excluded"])
+            for item in result["head"]["findings"]:
+                merge(scan["head"], item)
+            if result["compare"] == "baseline":
+                scan["compare"] = "baseline"
+            if result["base"] is None:
+                scan["has_base"] = False
+                if result["compare"] == "base" and not snapshot:
+                    problems.append(
+                        f"{result['scanner']}: there is no result of what the change is compared with")
+            else:
+                for item in result["base"]["findings"]:
+                    scan["base"][item["key"]] += item["count"]
+            problems += [f"{result['scanner']}: {error}" for error in result["errors"]]
+    return scans
+
+
+# --- the accept list ------------------------------------------------------
+
+FIELDS = ("id", "path", "reason", "expires")
+
+
+def parse_date(text):
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+        raise ValueError(text)
+    return datetime.date.fromisoformat(text)
+
+
+def entry_name(raw, index):
+    if isinstance(raw, dict) and is_text(raw.get("id")) and is_text(raw.get("path")):
+        return f"the entry for {raw['id']} in {raw['path']}"
+    return f"entry {index + 1}"
+
+
+def raw_entries(path):
+    """The entries as written, or None when there is no such list."""
+    try:
+        data = strict_json(path)
+        check(isinstance(data, dict) and data["schema"] == 1)
+        check(isinstance(data["accepted"], list))
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return data["accepted"]
+
+
+def entry_problems(raw):
+    if not isinstance(raw, dict):
+        return ["it is not an object"]
+    wrong = [f"{field} is missing or empty" for field in FIELDS if not is_text(raw.get(field))]
+    if is_text(raw.get("expires")):
+        try:
+            parse_date(raw["expires"])
+        except ValueError:
+            wrong.append("expires is not a date written YYYY-MM-DD")
+    if "package" in raw and not is_text(raw["package"]):
+        wrong.append("package is empty")
+    if "also" in raw and not (isinstance(raw["also"], list) and all(is_text(a) for a in raw["also"])):
+        wrong.append("also is not a list of ids")
+    return wrong
+
+
+def valid_entries(raws, errors):
+    entries = []
+    for index, raw in enumerate(raws):
+        wrong = entry_problems(raw)
+        errors += [f"{entry_name(raw, index)}: {reason}" for reason in wrong]
+        if not wrong:
+            entries.append(dict(raw, until=parse_date(raw["expires"])))
+    return sorted(entries, key=lambda e: (e["path"], e["id"], e.get("package", "")))
+
+
+def covers(entry, item):
+    """Whether an accept entry names this finding."""
+    also = entry.get("also")
+    ids = {entry.get("id")} | set(also if isinstance(also, list) else [])
+    return (entry.get("path") == item["path"]
+            and bool(ids & ({item["rule"]} | set(item["also"])))
+            and entry.get("package") in (None, item["package"]))
+
+
+# --- the baseline ---------------------------------------------------------
+
+def read_baseline(path):
+    """(findings per scanner as counts, CodeQL alert numbers), or None."""
+    try:
+        data = strict_json(path)
+        check(isinstance(data, dict) and data["schema"] == 1)
+        check(set(data) <= {"schema", "created", "findings", "codeql"})
+        check(isinstance(data["findings"], dict) and isinstance(data["codeql"], list))
+        for keys in data["findings"].values():
+            check(isinstance(keys, list) and all(is_text(k) for k in keys))
+        check(all(is_count(n) for n in data["codeql"]))
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return {s: Counter(keys) for s, keys in data["findings"].items()}, set(data["codeql"])
+
+
+def proof(scans, scanner, key, old, added):
+    """How many of the added entries the base is shown to have."""
+    scan = scans.get(scanner)
+    if scan is None or not scan["has_base"]:
+        return 0
+    return min(added, max(0, scan["base"][key] - old))
+
+
+def judge_baseline(scans, change, base):
+    """Returns (effective, added, removed, unproven). The version of the base
+    counts, plus those added entries for which the base has the finding."""
+    new, new_codeql = change
+    old, old_codeql = base
+    effective, added, removed, unproven = {}, [], [], []
+    for scanner in sorted(set(new) | set(old)):
+        before = old.get(scanner, Counter())
+        after = new.get(scanner, Counter())
+        effective[scanner] = Counter(before)
+        for key, count in sorted((after - before).items()):
+            proven = proof(scans, scanner, key, before[key], count)
+            effective[scanner][key] += proven
+            added.append((scanner, key, count))
+            if proven < count:
+                unproven.append((scanner, key))
+        for key, count in sorted((before - after).items()):
+            removed.append((scanner, key, count))
+    for number in sorted(new_codeql - old_codeql):
+        added.append(("codeql", str(number), 1))
+        unproven.append(("codeql", str(number)))
+    removed += [("codeql", str(number), 1) for number in sorted(old_codeql - new_codeql)]
+    return effective, added, removed, unproven
+
+
+# --- judging --------------------------------------------------------------
+
+def judge(scans, entries, baseline, snapshot, today):
+    """Splits the findings of the head into new, accepted and existing."""
+    rows = {"new": [], "accepted": [], "existing": []}
+    totals = {name: Counter() for name in scans}
+    for name, scan in scans.items():
+        for key, item in scan["head"].items():
+            count = item["count"]
+            matching = [e for e in entries if covers(e, item)]
+            entry = next((e for e in matching if e["until"] >= today), None)
+            if entry:
+                parts = {"accepted": count}
+            else:
+                if snapshot or scan["compare"] == "baseline":
+                    known = baseline.get(name, Counter())[key]
+                else:
+                    known = scan["base"][key]
+                fresh = max(0, count - known)
+                parts = {"new": fresh, "existing": count - fresh}
+            for status, number in parts.items():
+                if number:
+                    rows[status].append({"scanner": name, "item": item, "count": number,
+                                         "entry": entry})
+                    totals[name][status] += number
+    for listed in rows.values():
+        listed.sort(key=lambda r: (RANK[r["item"]["severity"]], r["item"]["path"],
+                                   r["item"]["rule"], r["item"]["line"], r["item"]["package"],
+                                   r["scanner"], r["item"]["key"]))
+    return rows, totals
+
+
+# --- writing --------------------------------------------------------------
+
+def plain(value):
+    """One line without control characters."""
+    return "".join(c if c.isprintable() else " " for c in str(value))
+
+
+def md(value):
+    """Text from the change, so that it stays text in Markdown: no table break,
+    no HTML, no mention, no reference and no link."""
+    text = plain(value).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    text = re.sub(r"([\\`*_\[\]()|~$])", r"\\\1", text)
+    for found, written in (("#", "#\u200b"), ("@", "@\u200b"), ("://", ":\u200b//"),
+                           ("www.", "www\u200b.")):
+        text = text.replace(found, written)
+    return text
+
+
+def safe_id(text):
+    return re.sub(r"[^A-Za-z0-9._:/-]", "?", text)[:80]
+
+
+def block(title, rows, head=(), tail=()):
+    return {"title": title, "head": list(head), "rows": list(rows), "tail": list(tail)}
+
+
+def assemble(header, blocks):
+    lines = list(header)
+    for part in blocks:
+        lines += ["", part["title"], ""] + part["head"] + part["rows"] + part["tail"]
+    return "\n".join(lines) + "\n"
+
+
+def where(item):
+    return md(item["path"]) + (f":{item['line']}" if item["line"] else "")
+
+
+def finding_table(title, rows, extra_name="", extra=None):
+    head = [f"| Severity | Finding | Where | Package | What |{' ' + extra_name + ' |' if extra else ''}",
+            f"|---|---|---|---|---|{'---|' if extra else ''}"]
+    lines = []
+    for row in rows:
+        item = row["item"]
+        rule = md(item["rule"]) + (f" ({md(', '.join(item['also']))})" if item["also"] else "")
+        times = f" (x{row['count']})" if row["count"] > 1 else ""
+        line = (f"| {item['severity']} | {rule} | {where(item)}{times} | {md(item['package'])} "
+                f"| {md(item['title'])} |")
+        lines.append(line + (f" {extra(row)} |" if extra else ""))
+    return block(f"### {title} ({sum(r['count'] for r in rows)})", lines or ["None."],
+                 head if lines else [])
+
+
+def paste_entries(rows, today, accept_path):
+    expires = (today + datetime.timedelta(days=DAYS)).isoformat()
+    lines, seen = [], set()
+    for row in rows:
+        item = row["item"]
+        entry = {"id": item["rule"], "path": item["path"]}
+        if item["package"]:
+            entry["package"] = item["package"]
+        entry.update(reason="", expires=expires)
+        line = json.dumps(entry) + ","
+        if line not in seen:
+            seen.add(line)
+            lines.append(line)
+    title = (f"To accept a new finding, add its line to `{md(accept_path)}` "
+             "and give it a reason. An empty reason is refused.")
+    return block(title, lines, ["```json"], ["```"])
+
+
+def examined_cell(examined):
+    if not examined:
+        return "nothing to examine"
+    listed = sorted(examined, key=lambda e: (e["path"], e["unit"]))
+    return "<br>".join(f"{md(e['path'])}: {e['count']} {md(e['unit'])}" for e in listed)
+
+
+def covered_by(raw, scans):
+    if not isinstance(raw, dict):
+        return "matches nothing"
+    found = sorted(
+        f"{item['severity']} {item['rule']} in {item['path']}"
+        + (f" ({item['package']})" if item["package"] else "")
+        for scan in scans.values() for item in scan["head"].values() if covers(raw, item))
+    return md("; ".join(found)) if found else "matches nothing"
+
+
+def described(raw, field):
+    value = raw.get(field) if isinstance(raw, dict) else None
+    return md(value) if value is not None else ""
+
+
+def accept_changes(before, after, scans):
+    """The entries that the change adds and removes."""
+    rows = []
+    for what, listed, other in (("added", after, before), ("removed", before, after)):
+        for raw in listed:
+            if raw not in other:
+                rows.append(
+                    f"| {what} | {described(raw, 'id')} | {described(raw, 'path')} "
+                    f"| {described(raw, 'reason')} | {described(raw, 'expires')} "
+                    f"| {covered_by(raw, scans)} |")
+    return sorted(rows)
+
+
+# --- main -----------------------------------------------------------------
+
+def main(work):
+    out = os.path.join(work, "out")
+    os.makedirs(out, exist_ok=True)
+    context = strict_json(os.path.join(work, "context.json"))
+    snapshot = context["kind"] == "snapshot"
+    today_text = os.environ.get("SECURITY_TODAY")
+    today = (parse_date(today_text) if today_text
+             else datetime.datetime.now(datetime.timezone.utc).date())
+
+    problems = list(context["errors"])
+    scans = read_scans(work, context["results"], snapshot, problems)
+    if not scans and not problems:
+        problems.append("there is no scan result to judge")
+
+    accept_errors, notes = [], []
+    after = raw_entries(os.path.join(work, "accept.change"))
+    if after is None:
+        accept_errors.append(f"{context['accept_path']} is missing or not a valid accept list")
+        after = []
+    entries = valid_entries(after, accept_errors)
+
+    baseline_errors = []
+    change = read_baseline(os.path.join(work, "baseline.change"))
+    if change is None:
+        baseline_errors.append(f"{context['baseline_path']} is missing or not a valid baseline")
+        change = ({}, set())
+
+    accept_rows, baseline_added, baseline_removed, unproven = [], [], [], []
+    if snapshot:
+        effective = change[0]
+    else:
+        before = raw_entries(os.path.join(work, "accept.base"))
+        if before is None:
+            notes.append("There is no accept list to compare with, so every entry counts as added.")
+            before = []
+        accept_rows = accept_changes(before, after, scans)
+        base = read_baseline(os.path.join(work, "baseline.base"))
+        if base is None:
+            notes.append("There is no baseline to compare with, so every entry counts as added.")
+            base = ({}, set())
+        effective, baseline_added, baseline_removed, unproven = judge_baseline(scans, change, base)
+
+    rows, totals = judge(scans, entries, effective, snapshot, today)
+    blocking = [r for r in rows["new"] if r["item"]["severity"] in BLOCKING]
+
+    warnings = [
+        f"the accept list entry for {e['id']} in {e['path']} matches nothing"
+        for e in entries
+        if not any(covers(e, item) for scan in scans.values() for item in scan["head"].values())]
+
+    # --- the verdict ------------------------------------------------------
+    reasons = []
+    if blocking:
+        ids = sorted({safe_id(r["item"]["rule"]) for r in blocking})
+        more = f" and {len(ids) - 10} more" if len(ids) > 10 else ""
+        reasons.append(f"new findings that block: {', '.join(ids[:10])}{more}")
+    if accept_errors:
+        reasons.append("the accept list is missing or has an invalid entry")
+    if baseline_errors:
+        reasons.append("the baseline is missing or cannot be read")
+    if unproven:
+        reasons.append(f"the baseline adds {len(unproven)} entries without proof that the base has them")
+    if problems:
+        reasons.append(f"{len(set(problems))} problems with the scans or the run")
+    secret = context["secrets"]
+    if secret["state"] not in ("passed", "not-asked"):
+        reasons.append(secret["reason"])
+    verdict = "security: passed" if not reasons else f"security: failed: {'; '.join(reasons)}"
+
+    # --- the report -------------------------------------------------------
+    header = [f"## Security: {'passed' if not reasons else 'failed'}", ""]
+    header += [f"- {md(reason)}" for reason in reasons]
+    header += ["", "| Scan | Examined | New | Accepted | Existing |", "|---|---|---|---|---|"]
+    for name in sorted(scans):
+        scan, total = scans[name], totals[name]
+        header.append(
+            f"| {md(name)}: {md(', '.join(sorted(scan['covers'])))} "
+            f"| {examined_cell(scan['examined'])} "
+            f"| {total['new']} | {total['accepted']} | {total['existing']} |")
+    asked = f"{md(secret['commits'])} commits scanned" if secret["commits"] else "see below"
+    header.append(f"| Secrets: GitGuardian | {asked} | - | - | - |")
+
+    manifests = sum(1 for s in scans.values() for e in s["examined"] if e["unit"] == "packages")
+    header += ["", f"Dependency manifests: {manifests}", "",
+               f"Secrets: {md(secret['detail'])}" + (f" {secret['url']}" if secret["url"] else "")]
+    excluded = sorted({e for s in scans.values() for e in s["excluded"]})
+    if excluded:
+        header.append(f"Excluded: {md(', '.join(excluded))}")
+    if context["not_run"]:
+        header.append(
+            f"Not run, because nothing it reads changed: {md(', '.join(sorted(context['not_run'])))}")
+
+    blocks = []
+    failures = sorted(set(problems)) + sorted(accept_errors) + sorted(baseline_errors)
+    failures += [f"the baseline adds {key} ({scanner}) without proof that the base has the finding"
+                 for scanner, key in unproven]
+    if failures:
+        blocks.append(block("### Problems", [f"- {md(f)}" for f in failures]))
+    if not snapshot:
+        if accept_rows:
+            blocks.append(block(
+                "### Accept list changed", accept_rows,
+                ["| Change | Id | Path | Reason | Expires | Covers |", "|---|---|---|---|---|---|"]))
+        else:
+            blocks.append(block("### Accept list: unchanged", []))
+        changed = [f"- added: {md(s)}: {md(k)}" + (f" (x{n})" if n > 1 else "")
+                   for s, k, n in baseline_added]
+        changed += [f"- removed: {md(s)}: {md(k)}" + (f" (x{n})" if n > 1 else "")
+                    for s, k, n in baseline_removed]
+        blocks.append(block("### Baseline changed", changed) if changed
+                      else block("### Baseline: unchanged", []))
+    blocks.append(finding_table(
+        "New findings", rows["new"], "Blocks",
+        lambda r: "yes" if r["item"]["severity"] in BLOCKING else "no"))
+    if rows["new"]:
+        blocks.append(paste_entries(rows["new"], today, context["accept_path"]))
+    blocks.append(finding_table(
+        "Accepted", rows["accepted"], "Accepted until, and why",
+        lambda r: f"{md(r['entry']['expires'])}: {md(r['entry']['reason'])}"))
+    blocks.append(finding_table("Existing", rows["existing"]))
+    if warnings or notes:
+        blocks.append(block("### Notes", [f"- {md(w)}" for w in sorted(warnings)]
+                            + [f"- {md(n)}" for n in notes]))
+
+    with open(os.path.join(out, "summary.md"), "w", encoding="utf-8") as handle:
+        handle.write(assemble(header, blocks))
+    with open(os.path.join(out, "comment.md"), "w", encoding="utf-8") as handle:
+        handle.write(assemble([MARKER] + header, blocks))
+
+    candidate = {
+        "schema": 1,
+        "created": today.isoformat(),
+        "findings": {name: sorted(key for key, item in scan["head"].items()
+                                  for _ in range(item["count"]))
+                     for name, scan in sorted(scans.items())},
+        "codeql": [],
+    }
+    with open(os.path.join(out, "baseline-candidate.json"), "w", encoding="utf-8") as handle:
+        json.dump(candidate, handle, indent=2)
+        handle.write("\n")
+    with open(os.path.join(out, "verdict"), "w", encoding="utf-8") as handle:
+        handle.write(verdict + "\n")
+
+    # --- the log ------------------------------------------------------------
+    # The text comes from the change: the runner must not read it as commands.
+    token = f"security-{secrets.token_hex(16)}"
+    print(f"::stop-commands::{token}")
+    for name in sorted(scans):
+        total = totals[name]
+        print(f"{plain(name)}: new {total['new']}, accepted {total['accepted']}, "
+              f"existing {total['existing']}")
+        for entry in sorted(scans[name]["examined"], key=lambda e: (e["path"], e["unit"])):
+            print(f"  examined {plain(entry['path'])}: {entry['count']} {plain(entry['unit'])}")
+    for status in ("new", "accepted", "existing"):
+        for row in rows[status]:
+            item = row["item"]
+            print(plain(f"{status} {item['severity']} {item['rule']} {item['path']}:{item['line']} "
+                        f"{item['package']} (x{row['count']}): {item['title']}"))
+    for line in failures + sorted(warnings):
+        print(plain(line))
+    print(plain(f"Secrets: {secret['detail']} {secret['url']}"))
+    print(f"::{token}::")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1])
