@@ -1,0 +1,43 @@
+name: xcode-analyze
+description: Runs Xcode's static analyzer on one scheme without signing and writes the findings, and the count of analyzed files, as a result file for the security report
+
+inputs:
+  kind:
+    description: project or workspace
+    required: true
+  path:
+    description: Path of the .xcodeproj or .xcworkspace in the repository
+    required: true
+  scheme:
+    description: Scheme name
+    required: true
+  destination:
+    description: xcodebuild destination
+    required: false
+    default: generic/platform=iOS Simulator
+  exclude:
+    description: >-
+      Paths that are not this repository's code, one per line, each a file or a
+      folder. Their findings are left out, their files are not expected, and the
+      result says so
+    required: false
+    default: ''
+  output:
+    description: >-
+      Folder for the result file xcode-analyzer.json. Calls with the same folder
+      add up to one result, so that a repository with several schemes has one
+      count of files
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        KIND: ${{ inputs.kind }}
+        PROJ: ${{ inputs.path }}
+        SCHEME: ${{ inputs.scheme }}
+        DEST: ${{ inputs.destination }}
+        EXCLUDE: ${{ inputs.exclude }}
+        OUTPUT: ${{ inputs.output }}
+      run: bash "$GITHUB_ACTION_PATH/xcode-analyze.sh"
