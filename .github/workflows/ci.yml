@@ -37,7 +37,7 @@ jobs:
   # Runs the actions the way a caller would.
   smoke:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 12
     permissions:
       contents: read
       # coverage and maven-files.sh list the artifacts of the run.
