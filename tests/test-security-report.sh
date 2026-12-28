@@ -73,8 +73,9 @@ finish() {
 
 mkdir "${TMP}/bin"
 
-# API is a folder of answers. The filter of --jq is applied with jq, so that the
-# filters of the script are tested too. A file <answer>.delay holding N makes the
+# API is a folder of answers. An artifact of the run is a line "id name" in the
+# file uploads, its zip in zips/, and its files in artifacts/<name>. The filter of
+# --jq is applied with jq, so that the filters of the script are tested too. A file <answer>.delay holding N makes the
 # first N-1 questions come back empty.
 cat >"${TMP}/bin/gh" <<'EOF'
 #!/usr/bin/env bash
@@ -132,9 +133,18 @@ path="${path%%\?*}"
 path="${path#repos/owner/repo/}"
 if [ "${path}" = actions/runs/7/artifacts ]; then
   [ -z "${LIST_FAILS:-}" ] || exit 1
-  ls "${API}/artifacts" | jq -R . | jq -s '{artifacts: map({name: ., expired: false})}' | answer
+  jq -R 'split(" ") | {id: (.[0] | tonumber), name: .[1], expired: false}' "${API}/uploads" |
+    jq -s '{artifacts: .}' | answer
   exit
 fi
+case "${path}" in
+  actions/artifacts/*/zip)
+    [ -z "${DOWNLOAD_FAILS:-}" ] || exit 1
+    id="${path#actions/artifacts/}"
+    cat "${API}/zips/${id%/zip}.zip" 2>/dev/null || missing
+    exit
+    ;;
+esac
 file="${API}/${path}.json"
 if [ -f "${file}.delay" ]; then
   echo . >>"${file}.asked"
@@ -179,13 +189,78 @@ results() {
      compare: "base", errors: []}' | jq "${3:-.}" >"${RES}/trivy.json"
 }
 
+# zip_of ZIP FOLDER: the files of the folder, as GitHub serves an artifact.
+zip_of() {
+  python3 -I - "$1" "$2" <<'PY'
+import os
+import sys
+import zipfile
+
+with zipfile.ZipFile(sys.argv[1], "w", zipfile.ZIP_DEFLATED) as archive:
+    for folder, _, files in os.walk(sys.argv[2]):
+        for name in sorted(files):
+            path = os.path.join(folder, name)
+            archive.write(path, os.path.relpath(path, sys.argv[2]))
+PY
+}
+
+# odd_zip ZIP KIND: a zip that must not be unpacked.
+odd_zip() {
+  python3 -I - "$1" "$2" <<'PY'
+import sys
+import zipfile
+
+path, kind = sys.argv[1:3]
+with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
+    if kind == "outside":
+        archive.writestr("../outside.json", "{}")
+    elif kind == "root":
+        archive.writestr("/outside.json", "{}")
+    elif kind == "link":
+        member = zipfile.ZipInfo("link.json")
+        member.external_attr = 0o120777 << 16
+        archive.writestr(member, "/etc/hosts")
+    elif kind == "large":
+        archive.writestr("large.json", b" " * (50 * 1024 * 1024 + 1))
+PY
+}
+
+sha256_of() {
+  python3 -I -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$1"
+}
+
+# uploaded NAME: one more artifact of the run, whose zip is to be written to ZIP.
+uploaded() {
+  local id
+  id=$(($(wc -l <"${API}/uploads") + 1))
+  echo "${id} $1" >>"${API}/uploads"
+  ZIP="${API}/zips/${id}.zip"
+}
+
 # artifact NAME SCANNER [FILTER]: a result file that another job uploaded, as the
-# Xcode analyzer writes it.
+# Xcode analyzer writes it. Sets DIGEST to the digest of its zip.
 artifact() {
   jq -n --arg s "$2" '
     {schema: 1, scanner: $s, covers: "1 of 1 file analyzed", excluded: [],
      head: {examined: [{path: "App.m", count: 1, unit: "analyzed"}], findings: []},
      base: null, compare: "baseline", errors: []}' | jq "${3:-.}" | put "artifacts/$1/$2.json"
+  uploaded "$1"
+  zip_of "${ZIP}" "${API}/artifacts/$1"
+  DIGEST="$(sha256_of "${ZIP}")"
+}
+
+# strange NAME KIND: an artifact that holds what must not be unpacked.
+strange() {
+  mkdir -p "${API}/artifacts/$1"
+  uploaded "$1"
+  odd_zip "${ZIP}" "$2"
+  DIGEST="$(sha256_of "${ZIP}")"
+}
+
+# handed NAME [DIGEST] [JOB]: needs, with the digest as the output of the job.
+handed() {
+  jq -cn --arg n "$1" --arg d "${2-${DIGEST}}" --arg j "${3:-xcode}" \
+    '{($j): {result: "success", outputs: {($n): $d}}}'
 }
 
 # entry ID [PATH] [REASON] [EXPIRES]
@@ -246,7 +321,10 @@ files() {
 # A pull request without findings that passes.
 fresh() {
   rm -rf "${TMP}/run"
-  mkdir -p "${API}/artifacts" "${TMP}/run/temp" "${RES}"
+  mkdir -p "${API}/artifacts" "${API}/zips" "${TMP}/run/temp" "${RES}"
+  : >"${API}/uploads"
+  DIGEST=''
+
   : >"${TMP}/run/calls"
   : >"${TMP}/run/output"
   : >"${TMP}/run/summary"
@@ -701,21 +779,19 @@ results '' null '.compare = "baseline"'
 report
 assert "no base is right for a scan that compares with the baseline" green
 
-SCAN_OK='{"scan":{"result":"success","outputs":{}}}'
-
 fresh
 artifact security-xcode xcode-analyzer
-NEEDS="${SCAN_OK}" NAMES=security-xcode DOWNLOAD_FAILS=1 report
+NEEDS="$(handed security-xcode)" NAMES=security-xcode DOWNLOAD_FAILS=1 report
 assert "a failed download is red" red
 
 fresh
 artifact security-xcode xcode-analyzer
-NEEDS="${SCAN_OK}" NAMES=security-xcode LIST_FAILS=1 report
+NEEDS="$(handed security-xcode)" NAMES=security-xcode LIST_FAILS=1 report
 assert "a failed listing of the artifacts is red" red
 
 fresh
 artifact security-xcode xcode-analyzer
-NEEDS="${SCAN_OK}" NAMES=security-xcode report
+NEEDS="$(handed security-xcode)" NAMES=security-xcode report
 assert "the results of this job and of another are read together" green
 assert "each has its row" grep -q -F "| xcode-analyzer: " "${TMP}/run/summary"
 
@@ -738,14 +814,15 @@ NEEDS='{"changes":{"result":"success","outputs":{}}}' NAMES='security-xcode:buil
 assert "name:output missing is red when the output is not there" red
 
 fresh
-NEEDS="${SCAN_OK}" NAMES='security-xcode:build' report
+NEEDS='{"scan":{"result":"success","outputs":{}}}' NAMES='security-xcode:build' report
 assert "name:output missing is red without a job changes" red
 
 fresh
 artifact security-xcode xcode-analyzer \
   '.head.findings = [{rule: "core.NullDereference", also: [], path: "App.m", package: "",
     severity: "high", title: "T", line: 1, key: "core.NullDereference|App.m|h", count: 1}]'
-NEEDS='{"changes":{"result":"success","outputs":{"build":"false"}}}' NAMES='security-xcode:build' report
+NEEDS="$(handed security-xcode | jq -c '.changes = {result: "success", outputs: {build: "false"}}')" \
+  NAMES='security-xcode:build' report
 assert "an artifact that is there is judged also when it could be missing" red_with core.NullDereference
 
 fresh
@@ -1001,6 +1078,224 @@ assert "a push hands no text over" test ! -e "${TEXT}"
 fresh
 schedule
 assert "nor does a scheduled run" test ! -e "${TEXT}"
+
+# --- files from other jobs ------------------------------------------------
+
+NOT_THE_DIGEST="the artifact security-xcode does not have the digest that the job xcode handed over"
+SMUGGLED='.covers = "SMUGGLED-COVERS" | .errors = ["SMUGGLED-ERROR"]'
+# nothing_smuggled: nothing of the content of the artifact is shown.
+nothing_smuggled() {
+  no_summary SMUGGLED && ! logged SMUGGLED && ! commented SMUGGLED
+}
+# analyzer SEVERITY: one finding of the analyzer, as a filter for artifact.
+analyzer() {
+  echo ".head.findings = [{rule: \"core.NullDereference\", also: [], path: \"App.m\", package: \"\",
+    severity: \"$1\", title: \"T\", line: 1, key: \"core.NullDereference|App.m|h\", count: 1}]"
+}
+
+section "only this job's results without a name of an artifact"
+
+fresh
+results "${HIGH}" ''
+artifact security-scan trivy '.compare = "base" | .base = {examined: [], findings: []}'
+artifact security-report trivy
+artifact security-xcode xcode-analyzer
+report
+assert "clean artifacts of the run change nothing about a new finding" red_with CVE-1
+assert "the new finding stays new" row 1 0 0
+assert "and no artifact was asked for" not_called "actions/"
+
+section "a file from another job"
+
+fresh
+artifact security-xcode xcode-analyzer "$(analyzer high)"
+NEEDS="$(handed security-xcode)" NAMES=security-xcode report
+assert "a file with the digest of the output is read" red_with core.NullDereference
+assert "it is fetched by its id" called "actions/artifacts/1/zip"
+assert "and not by gh run" not_called "gh run"
+
+fresh
+artifact security-xcode xcode-analyzer "${SMUGGLED}"
+NEEDS="$(handed security-xcode "$(printf '0%.0s' {1..64})")" NAMES=security-xcode report
+assert "another digest is red" red
+assert "and the artifact and the job are named" summary "${NOT_THE_DIGEST}"
+assert "and nothing of its content is shown" nothing_smuggled
+
+fresh
+artifact security-xcode xcode-analyzer
+old="${DIGEST}"
+artifact security-xcode xcode-analyzer "${SMUGGLED}"
+NEEDS="$(handed security-xcode "${old}")" NAMES=security-xcode report
+assert "an artifact that replaced the one of the job is red" red
+assert "and is not read" nothing_smuggled
+
+fresh
+artifact security-xcode xcode-analyzer "${SMUGGLED}"
+NEEDS='{"xcode":{"result":"success","outputs":{}}}' NAMES=security-xcode report
+assert "no job with the output is red" red
+assert "no job with the output: the artifact is named" summary "handed over a digest for the artifact security-xcode"
+assert "no job with the output: nothing is shown" nothing_smuggled
+
+fresh
+artifact security-xcode xcode-analyzer "${SMUGGLED}"
+NEEDS="$(jq -cn --argjson a "$(handed security-xcode)" --argjson b "$(handed security-xcode "${DIGEST}" forge)" '$a + $b')" \
+  NAMES=security-xcode report
+assert "two jobs with the output are red" red
+assert "two jobs: the artifact is named" summary "more than one needed job handed over a digest for the artifact security-xcode"
+assert "two jobs: nothing is shown" nothing_smuggled
+
+for given in '' 'abc' "sha256:$(printf '0%.0s' {1..64})"; do
+  fresh
+  artifact security-xcode xcode-analyzer "${SMUGGLED}"
+  NEEDS="$(handed security-xcode "${given}")" NAMES=security-xcode report
+  assert "an output that is no digest is red: '${given:0:10}'" red
+  assert "no digest, the artifact is named: '${given:0:10}'" \
+    summary "did not hand over a SHA-256 digest for the artifact security-xcode"
+  assert "no digest, nothing is shown: '${given:0:10}'" nothing_smuggled
+done
+
+fresh
+artifact security-xcode xcode-analyzer "${SMUGGLED}"
+NEEDS="$(handed security-xcode "$(printf '0%.0s' {1..64})" |
+  jq -c '.changes = {result: "success", outputs: {build: "false"}}')" NAMES='security-xcode:build' report
+assert "present although changes wrote false: the digest still decides" red
+assert "present although changes wrote false: nothing is shown" nothing_smuggled
+
+for broken in 'not json' '[]' '{"xcode":{}}'; do
+  fresh
+  artifact security-xcode xcode-analyzer
+  NEEDS="${broken}" NAMES=security-xcode report
+  assert "needs that cannot be read is red with an artifact: '${broken}'" red_with "problems"
+done
+
+for kind in outside root link large; do
+  fresh
+  strange security-xcode "${kind}"
+  NEEDS="$(handed security-xcode)" NAMES=security-xcode report
+  assert "a zip is refused: ${kind}" summary "the artifact security-xcode cannot be unpacked safely"
+  assert "and the run is red: ${kind}" red
+  assert "and nothing is written outside: ${kind}" test -z "$(find "${TMP}/run/temp" -name outside.json)"
+done
+
+section "what a result from another job may say"
+
+MAY="the artifact security-xcode may only hand over a result of the scanner xcode-analyzer"
+
+fresh
+results "${HIGH}" ''
+artifact security-xcode trivy ".compare = \"base\" | .base = {examined: [], findings: [${HIGH}]}"
+NEEDS="$(handed security-xcode)" NAMES=security-xcode report
+assert "a result that names another scanner is refused" summary "${MAY}"
+assert "a finding it lists under base leaves a new finding of this job red" red_with CVE-1
+assert "a finding it lists under base leaves it new" row 1 0 0
+
+fresh
+results "${HIGH}" ''
+artifact security-xcode trivy ".head.findings = [] | .base = {examined: [], findings: [${HIGH}]}"
+NEEDS="$(handed security-xcode)" NAMES=security-xcode report
+assert "nor when it says that it compares with the baseline" red_with CVE-1
+
+fresh
+artifact security-xcode xcode-analyzer '.base = {examined: [], findings: []}'
+NEEDS="$(handed security-xcode)" NAMES=security-xcode report
+assert "a base that is not null is refused" summary "${MAY}"
+assert "a base that is not null is red" red
+
+fresh
+artifact security-xcode xcode-analyzer '.compare = "base"'
+NEEDS="$(handed security-xcode)" NAMES=security-xcode report
+assert "compare base is refused" summary "${MAY}"
+assert "compare base is red" red
+
+fresh
+results '' '' '.scanner = "xcode-analyzer"'
+artifact security-xcode xcode-analyzer "${SMUGGLED}"
+NEEDS="$(handed security-xcode)" NAMES=security-xcode report
+assert "a scanner that is also on disk is refused" \
+  summary "the artifact security-xcode holds a result of a scanner that ran in this job"
+assert "a scanner that is also on disk is red" red
+assert "and nothing of it is merged" nothing_smuggled
+
+fresh
+artifact security-maven trivy "${SMUGGLED}"
+NEEDS="$(handed security-maven)" NAMES=security-maven report
+assert "another name than the known ones is refused" \
+  summary "the artifact security-maven is not one that may hand over a result"
+assert "another name is red" red
+assert "and nothing of it is shown" nothing_smuggled
+
+fresh
+artifact security-xcode xcode-analyzer "$(analyzer high)"
+NEEDS="$(handed security-xcode)" NAMES=security-xcode report
+assert "a high analyzer finding that is not in the baseline is red" red_with core.NullDereference
+assert "and counted as new" grep -q -E '^\| xcode-analyzer: .*\| 1 \| 0 \| 0 \|$' "${TMP}/run/summary"
+
+fresh
+artifact security-xcode xcode-analyzer '.head.examined += [{path: "x", count: 9, unit: "packages"}]'
+NEEDS="$(handed security-xcode)" NAMES=security-xcode report
+assert "it adds nothing to the number of dependency manifests" summary "Dependency manifests: 1"
+
+section "the line about the analyzer"
+
+LINE="made in the job that builds the change"
+RUNS="run, or decide what runs, while the analyzer works"
+# changes FILE...: the files that the pull request changes.
+changes() {
+  jq -n --argjson f "$(files "$@")" '{status: "ahead", total_commits: 1, files: $f}' |
+    put "compare/${B}...${M}.json"
+}
+# with_analyzer: a run that reads a result of the analyzer.
+with_analyzer() {
+  artifact security-xcode xcode-analyzer
+  NEEDS="$(handed security-xcode)" NAMES=security-xcode report
+}
+
+fresh
+with_analyzer
+assert "a result of the analyzer comes with the line" summary "${LINE}"
+assert "the line is in the comment" commented "${LINE}"
+assert "without such files none is named" no_summary "${RUNS}"
+
+fresh
+changes A.xcodeproj/project.pbxproj B.xcscheme C.xcconfig tools/run.sh ios/Podfile .github/ci.yml App.m NOTES.md Podfile.lock
+with_analyzer
+for file in A.xcodeproj/project.pbxproj B.xcscheme C.xcconfig tools/run.sh ios/Podfile .github/ci.yml; do
+  assert "the line names ${file}" line_with "${RUNS}" "${file}"
+done
+for file in App.m NOTES.md Podfile.lock; do
+  assert "the line does not name ${file}" test -z "$(grep -F -- "${RUNS}" "${TMP}/run/summary" | grep -F -- "${file}")"
+done
+
+fresh
+jq -n --argjson f "$(jq -n '[range(300) | {filename: "f\(.)"}]')" \
+  '{status: "ahead", total_commits: 1, files: $f}' | put "compare/${B}...${M}.json"
+with_analyzer
+assert "a list of changed files that is cut off is said" summary "list of changed files is cut off"
+
+fresh
+changes 'a @octocat <img>.sh'
+with_analyzer
+assert "a file name in the line is escaped: no mention" no_summary "@octocat"
+assert "a file name in the line is escaped: no HTML" no_summary "<img"
+assert "and the file is named" summary "${RUNS}"
+
+fresh
+artifact security-xcode xcode-analyzer
+NEEDS="$(handed security-xcode)" NAMES=security-xcode schedule
+assert "a scheduled run has the line" summary "${LINE}"
+assert "and says nothing about changed files" no_summary "changed files"
+
+fresh
+changes tools/run.sh
+report
+assert "without a result from another job there is no line" no_summary "${LINE}"
+assert "and no file is named" no_summary "${RUNS}"
+
+fresh
+changes tools/run.sh
+artifact security-xcode xcode-analyzer
+NEEDS="$(handed security-xcode "$(printf '0%.0s' {1..64})")" NAMES=security-xcode report
+assert "a result that is refused brings no line" no_summary "${LINE}"
 
 # --- the action -----------------------------------------------------------
 
