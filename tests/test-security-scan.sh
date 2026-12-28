@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Runs security-scan/scan.sh and collect.py on repositories made here, with
-# stand-ins for curl, sha256sum, sleep, docker, Trivy, uv, mvn and gh.
+# stand-ins for curl, sha256sum, sleep, docker, Trivy, uv, mvn, gh and the
+# Python environment of mobsfscan.
 # Written for bash 3.2 and later. Needs git, jq and python3.
 # TEST_FORMAT=tap prints TAP instead of the ticked list.
 set -uo pipefail
@@ -202,6 +203,110 @@ mkdir -p "${folder}"
 echo "<project>${side}</project>" >"${folder}/of-${side}-1.0.pom"
 echo jar >"${folder}/of-${side}-1.0.jar"
 echo note >"${folder}/_remote.repositories"
+EOF
+
+# python3 as it is, except that a new environment is a stand-in: its pip and its
+# mobsfscan are venv.py. What they need is written into it, because the script
+# calls them with an empty environment.
+REAL_PYTHON="$(command -v python3)"
+cat >"${TMP}/bin/python3" <<EOF
+#!/usr/bin/env bash
+if [ "\${1:-} \${2:-} \${3:-}" = "-I -m venv" ]; then
+  echo "python3 \$*" >>"\${CALLS}"
+  mkdir -p "\$4/bin"
+  {
+    echo '#!/usr/bin/env bash'
+    for name in CALLS SEEN PIP_FAILS MOBSF_FAILS MOBSF_STATUS; do
+      printf 'export %s=%q\\n' "\${name}" "\${!name:-}"
+    done
+    printf 'exec %q -I %q %q "\$@"\\n' "${REAL_PYTHON}" "${TMP}/release/venv.py" "\$4"
+  } >"\$4/bin/python"
+  chmod +x "\$4/bin/python"
+  exit 0
+fi
+exec "${REAL_PYTHON}" "\$@"
+EOF
+
+# pip, and mobsfscan as the real one behaves: the status 1 for a finding of the
+# level ERROR, and the status 0 with a list of errors for what it cannot parse
+# or when Semgrep is not found.
+cat >"${TMP}/release/venv.py" <<'EOF'
+import json
+import os
+import re
+import shutil
+import sys
+
+venv, arguments = sys.argv[1], sys.argv[2:]
+
+
+def record(line):
+    with open(os.environ['CALLS'], 'a') as handle:
+        handle.write(line + '\n')
+
+
+if arguments[1:3] == ['-m', 'pip']:
+    record('pip ' + ' '.join(arguments[3:]))
+    if os.environ['PIP_FAILS']:
+        print('::error::no matching distribution')
+        sys.exit(1)
+    for name in ('mobsfscan', 'semgrep'):
+        full = os.path.join(venv, 'bin', name)
+        open(full, 'w').close()
+        os.chmod(full, 0o755)
+    sys.exit(0)
+
+arguments = arguments[2:]
+record('mobsfscan ' + ' '.join(arguments))
+record('mobsfscan-env SEMGREP_SEND_METRICS=' + os.environ.get('SEMGREP_SEND_METRICS', ''))
+side = os.path.basename(os.getcwd())
+shutil.copytree('.', os.path.join(os.environ['SEEN'], 'mobsfscan-' + side))
+if os.environ['MOBSF_FAILS'] == side:
+    sys.exit(int(os.environ['MOBSF_STATUS'] or 2))
+out = arguments[arguments.index('-o') + 1]
+files = arguments[arguments.index('-o') + 2:]
+
+RULES = [('ERRORPATTERN', 'ios_error', 'ERROR'), ('WARNPATTERN', 'ios_warn', 'WARNING'),
+         ('INFOPATTERN', 'ios_info', 'INFO'), ('SECRETPATTERN', 'ios_hardcoded_secret', 'WARNING')]
+results, errors = {}, []
+
+
+def problem(name, first, last, end):
+    errors.append({'code': 3, 'level': 'warn', 'type': ['PartialParsing', []], 'path': name,
+                   'spans': [{'file': name, 'start': {'line': first, 'col': 1},
+                              'end': {'line': last, 'col': end}}]})
+
+
+for name in files:
+    name = os.path.basename(name)
+    with open(name) as handle:
+        lines = handle.read().split('\n')
+    for number, line in enumerate(lines, 1):
+        for marker, rule, severity in RULES:
+            if marker not in line or 'mobsf-ignore:' in line or re.search(r'(?i)\bnosem', line):
+                continue
+            entry = results.setdefault(rule, {'files': [], 'metadata': {
+                'severity': severity, 'description': 'D'}})
+            entry['files'].append({'file_path': name, 'match_lines': [number, number]})
+        word = re.match(r'#(Preview|Playground)', line)
+        header = re.match(r'#(Preview|Playground)(\([^)]*\))?', line)
+        if 'BROKEN' in line:
+            problem(name, number, number, len(line) + 1)
+        elif 'WIDE' in line:
+            problem(name, number, number, len(line) + 1)
+        elif word and not (number > 1 and lines[number - 2].startswith('@available')):
+            problem(name, number, number, len(word.group(0)) + 1)
+        elif line.startswith('@available') and number < len(lines):
+            following = re.match(r'#(Preview|Playground)(\([^)]*\))?', lines[number])
+            if following:
+                problem(name, number, number + 1, len(following.group(0)) + 1)
+if files:
+    results['ios_missing'] = {'metadata': {'severity': 'INFO', 'description': 'M'}}
+if not shutil.which('semgrep'):
+    errors.append({'code': 3, 'level': 'warn', 'message': 'semgrep not found'})
+with open(out, 'w') as handle:
+    json.dump({'results': results, 'errors': errors}, handle)
+sys.exit(1 if any(entry['metadata']['severity'] == 'ERROR' for entry in results.values()) else 0)
 EOF
 
 # GitHub, for the file of another job.
@@ -1378,6 +1483,160 @@ write v.json '{"key_pair_name": "made-up", "ssh_cidrs": [], "static_ip_name": "x
 commit names
 EVENT=push TFVARS=v.json scan
 assert "names of keys and addresses are no secrets" no_errors
+
+# --- Objective-C and Swift ------------------------------------------------
+
+section "objective-c and swift: what is read"
+
+mobsf_scan() {
+  tool_scan mobsfscan
+}
+
+FILES='Objective-C and Swift files'
+
+files_read() {
+  is '[.head.examined[] | [.path, .count, .unit]]' "[[\"${FILES}\",$1,\"files\"]]"
+}
+
+not_installed() {
+  not_called "python3 -I -m venv" && not_called "pip " && not_called "mobsfscan --json"
+}
+
+fresh
+write tool.py 'x = 1'
+merged
+mobsf_scan
+assert "without Objective-C or Swift files mobsfscan is not installed and not run" not_installed
+assert "and the count is 0" files_read 0
+assert "without errors" no_errors
+
+fresh
+write Pods/a.m 'INFOPATTERN'
+commit pods
+merged
+EXCLUDE=Pods/ mobsf_scan
+assert "files that are all excluded do not get it installed" not_installed
+assert "and the exclusion is listed" is '.excluded' '["Pods/ (1 file)"]'
+
+# Three files: one of each severity, and one of each kind of source file.
+apple_repo() {
+  fresh
+  write App/Inspector.swift $'import Foundation\nERRORPATTERN'
+  write fixtures/Legacy.M 'WARNPATTERN'
+  write spec/Bridge.mm 'INFOPATTERN'
+  commit apple
+  merged
+}
+
+apple_repo
+mobsf_scan
+assert "ERROR is high, WARNING is medium and INFO is low" is \
+  '[.head.findings[] | select(.path != "") | [.rule, .path, .severity, .line]]' \
+  '[["ios_error","App/Inspector.swift","high",2],["ios_warn","fixtures/Legacy.M","medium",1],["ios_info","spec/Bridge.mm","low",1]]'
+assert "a finding without a file uses the rule and an empty path as its key" is \
+  '[.head.findings[] | select(.path == "") | [.rule, .key, .severity, .line]]' '[["ios_missing","ios_missing|","low",0]]'
+assert "the count is the number of tracked files that were passed to it" files_read 3
+assert "without errors, so a path that mobsfscan would skip by its name is read too" no_errors
+assert "it gets copies under plain names, and .mm as .m" test \
+  "$(cd "${TMP}/run/seen/mobsfscan-head" && echo *)" = "000001.swift 000002.m 000003.m"
+assert "the install takes only what is listed with a hash" called "--require-hashes"
+assert "and only finished packages, so that no build script runs" called "--only-binary :all:"
+assert "from no cache" called "--no-cache-dir"
+assert "from the list of the action" called "-r ${REPO_ROOT}/security-scan/mobsfscan-requirements.txt"
+assert "once for both sides" test "$(grep -c '^pip ' "${TMP}/run/calls")" -eq 1
+assert "Semgrep inside it sends no metrics" called "mobsfscan-env SEMGREP_SEND_METRICS=off"
+assert "no file of the repository changes" test -z "$(in_repo status --porcelain)"
+assert "the report says what it covers" is .covers '"Objective-C and Swift patterns"'
+
+fresh
+write App/a.swift $'ERRORPATTERN // mobsf-ignore: ios_error\nWARNPATTERN // NoSemgrep\nINFOPATTERN // nosem: x'
+merged
+mobsf_scan
+assert "a comment of the change cannot switch a finding off" is \
+  '[.head.findings[] | select(.path != "") | .rule]' '["ios_error","ios_warn","ios_info"]'
+
+fresh
+write App/a.swift $'SECRETPATTERN'
+merged
+mobsf_scan
+assert "the secret rule is left out" is '[.head.findings[] | select(.path != "") | .rule]' '[]'
+
+section "objective-c and swift: what the base has"
+
+fresh
+write App/a.swift 'ERRORPATTERN'
+commit apple
+changed_repo App/a.swift $'// moved\n// down\nERRORPATTERN\nWARNPATTERN'
+mobsf_scan
+assert "a finding on a moved line is the same in head and base, a new one is not" is \
+  '([.base.findings[].key] | sort) as $old | [.head.findings[] | select(.path != "" and (.key as $k | $old | index($k) | not)) | .rule]' \
+  '["ios_warn"]'
+
+fresh
+merged
+in_repo checkout -q -b change
+write App/a.swift 'ERRORPATTERN'
+commit more
+head_of_pr="$(in_repo rev-parse HEAD)"
+in_repo checkout -q main
+in_repo merge -q --no-ff change -m merge
+mobsf_scan
+assert "without such files in the base, its findings are empty, not unknown" is '.base.findings' '[]'
+
+section "objective-c and swift: what cannot be read"
+
+one_file() {
+  fresh
+  write App/a.swift "$1"
+  merged
+}
+
+one_file $'BROKEN\nERRORPATTERN'
+mobsf_scan
+assert "a file that could not be parsed is an error naming it" error "could not read all of App/a.swift"
+
+one_file $'#Preview {\n}\n#Playground {\n}\n@available(iOS 17, *)\n#Preview(traits: .x) {\n}\nERRORPATTERN'
+mobsf_scan
+assert "the word of a #Preview or #Playground macro that cannot be parsed is no error" no_errors
+assert "and the report says that it was left out" is '.excluded' \
+  '["the first words of 3 #Preview or #Playground macros, which cannot be parsed; the code in them is read"]'
+assert "the rest of the file is read" is '[.head.findings[] | select(.path != "") | .rule]' '["ios_error"]'
+
+one_file '#Preview { WIDE }'
+mobsf_scan
+assert "a part that cannot be parsed and holds more than the word is an error" error "could not read all of App/a.swift"
+
+one_file "$(python3 -c 'print("x" * 1000001)')"
+mobsf_scan
+assert "a file that is too large for it is an error" error "did not examine 1 file: App/a.swift"
+assert "and is not counted" files_read 0
+
+for status_ in 1 2; do
+  one_file 'ERRORPATTERN'
+  MOBSF_FAILS=head MOBSF_STATUS="${status_}" mobsf_scan
+  assert "status ${status_} without a result is an error" error "there is no readable report of the head"
+done
+assert "a status that no finding explains is named" error "mobsfscan ended with status 2 on the head"
+
+one_file 'ERRORPATTERN'
+PIP_FAILS=1 mobsf_scan
+assert "an install that fails is an error" error "mobsfscan could not be installed"
+assert "and nothing is said to be examined" is '.head.examined[0].path' "\"${FILES} (the scan failed)\""
+assert "what pip says is not read as a runner command" logged "::stop-commands::"
+
+section "objective-c and swift: the list of packages"
+
+requirements_are_pinned() {
+  python3 -I -c '
+import sys
+text = open(sys.argv[1]).read().replace("\\\n", " ")
+lines = [x for x in text.splitlines() if x.strip() and not x.lstrip().startswith("#")]
+sys.exit(0 if lines and all("==" in x and "--hash=sha256:" in x for x in lines)
+         and any(x.startswith("mobsfscan==1.2.0 ") for x in lines) else 1)' \
+    "${REPO_ROOT}/security-scan/mobsfscan-requirements.txt"
+}
+
+assert "every package is fixed by version and hash, and mobsfscan is 1.2.0" requirements_are_pinned
 
 # --- the action -----------------------------------------------------------
 
