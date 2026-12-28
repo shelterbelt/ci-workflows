@@ -189,6 +189,9 @@ say() {
 }
 say ok
 EOF
+  # The single quotes matter: the code rules of Semgrep read a run: line as a
+  # shell script and cannot parse ${{ }} outside them, which is an error of the
+  # scan and not a finding.
   write .github/workflows/unsafe.yml <<'EOF'
 name: unsafe
 on: pull_request
@@ -198,7 +201,7 @@ jobs:
     runs-on: ubuntu-24.04
     permissions: {}
     steps:
-      - run: echo "${{ github.event.pull_request.title }}"
+      - run: echo '${{ github.event.pull_request.title }}'
 EOF
   write App/Store.swift <<'EOF'
 import Foundation
