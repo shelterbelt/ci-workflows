@@ -1,14 +1,23 @@
-"""Turns Trivy's reports of the head and the base into the result file that
-security-report reads, and records every tracked manifest that nothing examined.
+"""Turns the reports of the scanners, of the head and the base, into the result
+files that security-report reads, and records every tracked file that a scanner
+should have examined and did not.
 
-    python3 -I collect.py --head-dir DIR --head-report FILE [--base-report FILE]
-                          [--errors FILE] --out FILE
+    python3 -I collect.py trivy --head-dir DIR --head-report FILE
+                          [--base-report FILE] [--errors FILE] --out FILE
+    python3 -I collect.py semgrep --head-dir DIR --head-report FILE
+                          [--base-dir DIR --base-report FILE] [--exclude LINES]
+                          [--secret-rules N] [--errors FILE] --out FILE
+    python3 -I collect.py exclusions --repo DIR --exclude LINES --ignore-file FILE
 
 A report that was asked for and cannot be read is an error in the result, and a
 base that cannot be read is null, never empty.
+
+"exclusions" checks what the caller excludes, writes the ignore file that
+Semgrep gets, and warns about an exclusion that matches nothing.
 """
 
 import argparse
+import hashlib
 import json
 import os
 import posixpath
@@ -242,6 +251,256 @@ def unexamined(root, files, packages, configs):
     return errors, empty
 
 
+# --- what the caller excludes ---------------------------------------------
+
+def under(path, prefix):
+    return path == prefix or path.startswith(prefix + "/")
+
+
+def excluded(path, exclude):
+    return any(under(path, prefix) for prefix in exclude)
+
+
+def prefixes(text):
+    """The excluded files and folders, one per line. Ends with status 2 for one
+    that could leave out the whole repository or point outside of it."""
+    wanted = set()
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        path = posixpath.normpath(line)
+        if path in (".", "..") or path.startswith(("/", "../")):
+            print("::error::security-scan: exclude must name paths inside the repository")
+            sys.exit(2)
+        wanted.add(path)
+    return sorted(wanted)
+
+
+def regular_files(root):
+    """The tracked files that are files: no link and no submodule."""
+    listing = subprocess.run(["git", "-C", root, "ls-files", "-s", "-z"], check=True,
+                             stdout=subprocess.PIPE).stdout
+    found = set()
+    for entry in listing.decode("utf-8", "replace").split("\0"):
+        meta, _, path = entry.partition("\t")
+        if path and meta.startswith("100"):
+            found.add(path)
+    return sorted(found)
+
+
+def left_out(files, exclude):
+    """What the report says is left out on purpose."""
+    lines = []
+    for prefix in exclude:
+        count = sum(under(path, prefix) for path in files)
+        if count:
+            lines.append(f"{prefix} ({count} file{'' if count == 1 else 's'})")
+        else:
+            lines.append(f"{prefix} (0 files: it matches nothing)")
+    return lines
+
+
+def exclusions(args):
+    exclude = prefixes(args.exclude)
+    files = regular_files(args.repo)
+    for prefix in exclude:
+        if not any(under(path, prefix) for path in files):
+            shown = "".join(c if c.isprintable() and c != "%" else " " for c in prefix)
+            print(f"::warning::security-scan: the exclusion {shown} matches no tracked file")
+    # In an ignore file a path is a pattern: the characters of one are taken literally.
+    with open(args.ignore_file, "w", encoding="utf-8") as handle:
+        for prefix in exclude:
+            handle.write("/" + re.sub(r"([\\*?\[\]])", r"\\\1", prefix) + "\n")
+
+
+# --- code -----------------------------------------------------------------
+
+def extensions(words):
+    return frozenset("." + word for word in words.split())
+
+
+# Code that Semgrep reads with rules of p/default. Objective-C has the analyzer of
+# Xcode; Lua and zsh have no scanner.
+CODE = extensions("bash c cjs clj cljc cljs cs go java js jsx kt kts mjs ml mli php phtml py "
+                  "pyi rb rs scala sh sol swift tf ts tsx")
+# Code that Semgrep lists as scanned although no rule of p/default reads it.
+NO_RULES = extensions("cc cpp cts cxx dart ex exs mts vue")
+LISTED_PATHS = 20
+
+
+def extension(path):
+    return posixpath.splitext(path)[1].lower()
+
+
+def named_files(paths, what):
+    """"3 tracked code files: a, b, c", cut when there are many."""
+    shown = ", ".join(paths[:LISTED_PATHS])
+    more = len(paths) - LISTED_PATHS
+    return (f"{len(paths)} {what}{'' if len(paths) == 1 else 's'}: {shown}"
+            + (f" and {more} more" if more > 0 else ""))
+
+
+def line_of(root, path, number):
+    """One line of a file of a copy, or None. A link does not lead outside."""
+    full = os.path.realpath(os.path.join(root, path))
+    if not full.startswith(os.path.realpath(root) + os.sep):
+        return None
+    try:
+        with open(full, "rb") as handle:
+            for index, line in enumerate(handle, 1):
+                if index == number:
+                    return line
+    except OSError:
+        return None
+    return None
+
+
+def code_key(rule, root, path, number):
+    """Rule, path and a hash of the flagged line, so that a moved line is the
+    same finding. The line is read here: Semgrep gives none without a login."""
+    line = line_of(root, path, number)
+    if line is None:
+        raise ValueError("a finding names a line that cannot be read")
+    digest = hashlib.sha256(line.strip()).hexdigest()[:16]
+    return "|".join((key_part(rule), key_part(path), digest))
+
+
+SEMGREP_SEVERITIES = {"ERROR": "HIGH", "WARNING": "MEDIUM", "INFO": "LOW"}
+# The ids of rules read from a file start with the folder it was read from.
+RULE_FOLDERS = ("rules.", "own.")
+
+
+def read_semgrep(report_path, root):
+    """Returns (scanned paths, findings by key, parts that were not read).
+    Raises when the file is not a report of Semgrep."""
+    with open(report_path, encoding="utf-8") as handle:
+        report = json.load(handle)
+    scanned = {relative(path) for path in report["paths"]["scanned"]}
+
+    found = {}
+    for item in report["results"]:
+        rule = item["check_id"]
+        for folder in RULE_FOLDERS:
+            if rule.startswith(folder):
+                rule = rule[len(folder):]
+                break
+        if "generic.secrets" in rule:
+            continue  # secrets are GitGuardian's task
+        path, number = relative(item["path"]), item["start"]["line"]
+        severity = item["extra"]["severity"]
+        add_finding(found, finding(
+            rule, [], path, "", SEMGREP_SEVERITIES.get(severity, severity),
+            item["extra"].get("message", ""), number, code_key(rule, root, path, number)))
+
+    unread = set()
+    for error in report["errors"]:
+        if error.get("level") == "info":
+            continue
+        kind = error.get("type", "error")
+        kind = str(kind[0] if isinstance(kind, list) and kind else kind)
+        unread.add((relative(str(error.get("path") or "")), kind))
+    return scanned, found, sorted(unread)
+
+
+def unread_errors(unread):
+    errors = [f"could not read all of {path} ({kind})" if path
+              else f"the scan was not complete ({kind})" for path, kind in unread]
+    if len(errors) > LISTED_PATHS:
+        errors[LISTED_PATHS:] = [f"and {len(errors) - LISTED_PATHS} more parts were not read"]
+    return errors
+
+
+def one_line_each(examined_name, count):
+    return [{"path": examined_name, "count": count, "unit": "files"}]
+
+
+def write_result(args, scanner, covers, exclude_lines, head, base, errors):
+    result = {
+        "schema": 1,
+        "scanner": scanner,
+        "covers": covers,
+        "excluded": exclude_lines,
+        "head": head,
+        "base": base,
+        "compare": "base",
+        "errors": sorted(set(errors)),
+    }
+    with open(args.out, "w", encoding="utf-8") as handle:
+        json.dump(result, handle, indent=1)
+        handle.write("\n")
+
+    counted = ", ".join(f"{e['count']} {e['unit']}" for e in head["examined"]
+                        if e["unit"] == "files")
+    print(f"security-scan: {scanner}: examined {counted or len(head['examined'])}, "
+          f"{len(head['findings'])} findings in the head, "
+          + (f"{len(base['findings'])} in the base" if base else "no base")
+          + f", {len(result['errors'])} errors")
+    for line in exclude_lines:
+        print(f"security-scan: {scanner}: left out {line}")
+    for error in result["errors"]:
+        print(f"security-scan: {scanner}: {error}")
+
+
+def sorted_findings(found):
+    return sorted(found.values(), key=lambda f: (
+        RANK[f["severity"]], f["path"], f["rule"], f["line"], f["package"], f["key"]))
+
+
+def read_errors(path):
+    if not path:
+        return []
+    with open(path, encoding="utf-8", errors="replace") as handle:
+        return [line.strip() for line in handle if line.strip()]
+
+
+def semgrep(args):
+    errors = read_errors(args.errors)
+    exclude = prefixes(args.exclude)
+    files, expected, unreadable_kind = [], [], []
+    try:
+        files = regular_files(args.head_dir)
+        kept = [path for path in files if not excluded(path, exclude)]
+        expected = [path for path in kept if extension(path) in CODE]
+        unreadable_kind = [path for path in kept if extension(path) in NO_RULES]
+    except (OSError, subprocess.CalledProcessError):
+        errors.append("the tracked files of the head could not be listed")
+    if unreadable_kind:
+        errors.append("Semgrep has no rules for "
+                      + named_files(unreadable_kind, "tracked code file"))
+
+    head = None
+    try:
+        scanned, found, unread = read_semgrep(args.head_report, args.head_dir)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        errors.append("there is no readable report of the head")
+        # Not "nothing to examine": nothing is known.
+        head = {"examined": one_line_each("code files (the scan failed)", 0), "findings": []}
+    if head is None:
+        missed = [path for path in expected if path not in scanned]
+        if missed:
+            errors.append("did not examine " + named_files(missed, "tracked code file"))
+        errors += unread_errors(unread)
+        head = {"examined": one_line_each("code files", len(expected) - len(missed)),
+                "findings": sorted_findings(found)}
+
+    base = None
+    if args.base_report:
+        # What the base does not give makes findings of the head new, never old,
+        # so a part of it that could not be read is not held against the change.
+        try:
+            _, found, _ = read_semgrep(args.base_report, args.base_dir)
+            base = {"examined": [], "findings": sorted_findings(found)}
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            errors.append("there is no readable report of the base")
+
+    covers = "code"
+    if args.secret_rules is not None:
+        covers += (f", p/default without its {args.secret_rules} secret rules; "
+                   "not Objective-C, Lua or zsh")
+    write_result(args, "semgrep", covers, left_out(files, exclude), head, base, errors)
+
+
 # --- the result file ------------------------------------------------------
 
 def side(packages, configs, found, empty=()):
@@ -255,19 +514,8 @@ def side(packages, configs, found, empty=()):
     }
 
 
-def main(argv):
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--head-dir", required=True)
-    parser.add_argument("--head-report", required=True)
-    parser.add_argument("--base-report")
-    parser.add_argument("--errors")
-    parser.add_argument("--out", required=True)
-    args = parser.parse_args(argv)
-
-    errors = []
-    if args.errors:
-        with open(args.errors, encoding="utf-8", errors="replace") as handle:
-            errors = [line.strip() for line in handle if line.strip()]
+def trivy(args):
+    errors = read_errors(args.errors)
 
     packages, configs, found = {}, {}, {}
     try:
@@ -309,6 +557,35 @@ def main(argv):
           + f", {len(result['errors'])} errors")
     for error in result["errors"]:
         print(f"security-scan: {error}")
+
+
+def main(argv):
+    parser = argparse.ArgumentParser()
+    tools = parser.add_subparsers(dest="tool", required=True)
+
+    def tool(name, run):
+        added = tools.add_parser(name)
+        added.set_defaults(run=run)
+        return added
+
+    for name, run in (("trivy", trivy), ("semgrep", semgrep)):
+        added = tool(name, run)
+        added.add_argument("--head-dir", required=True)
+        added.add_argument("--head-report", required=True)
+        added.add_argument("--base-report")
+        added.add_argument("--errors")
+        added.add_argument("--out", required=True)
+    tools.choices["semgrep"].add_argument("--base-dir")
+    tools.choices["semgrep"].add_argument("--exclude", default="")
+    tools.choices["semgrep"].add_argument("--secret-rules", type=int)
+
+    added = tool("exclusions", exclusions)
+    added.add_argument("--repo", required=True)
+    added.add_argument("--exclude", default="")
+    added.add_argument("--ignore-file", required=True)
+
+    args = parser.parse_args(argv)
+    args.run(args)
 
 
 if __name__ == "__main__":

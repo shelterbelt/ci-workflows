@@ -1,5 +1,13 @@
 name: security-scan
-description: Scans the change and what it is compared with for vulnerable dependencies and unsafe settings, and leaves the findings on this runner for security-report
+description: Scans the change and what it is compared with for vulnerable dependencies, unsafe settings and unsafe code, and leaves the findings on this runner for security-report
+
+inputs:
+  code-rules:
+    description: true reads the code with the Semgrep rules p/default, for a private repository; false for a public one, which has CodeQL
+    required: true
+  exclude:
+    description: Files and folders of the repository that the code scanners leave out, one per line. The report names each one and its number of files
+    default: ''
 
 outputs:
   results:
@@ -16,4 +24,6 @@ runs:
         REF_TYPE: ${{ github.ref_type }}
         BEFORE: ${{ github.event.before }}
         PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        CODE_RULES: ${{ inputs.code-rules }}
+        EXCLUDE: ${{ inputs.exclude }}
       run: bash "$GITHUB_ACTION_PATH/scan.sh"

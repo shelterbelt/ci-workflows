@@ -625,11 +625,11 @@ code_scan
 assert "a parse error of the base is not held against the change" no_errors
 
 code_repo
-SEMGREP_FAILS_ON=head code_scan
+SEMGREP_FAILS_ON='head' code_scan
 assert "a status of Semgrep that is not 0 is an error" error "Semgrep ended with status 2 on the head"
 
 code_repo
-SEMGREP_FAILS_ON=base code_scan
+SEMGREP_FAILS_ON='base' code_scan
 assert "also on the base" error "Semgrep ended with status 2 on the base"
 assert "and the base is null, not empty" is .base null
 
