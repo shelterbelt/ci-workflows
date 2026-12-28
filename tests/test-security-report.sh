@@ -1617,6 +1617,123 @@ scanned
 assert "a number that the change removes still counts until it is merged" green
 assert "and the removal is listed" summary "removed: codeql: 1"
 
+# An alert's number is not the same on every ref, so a finding is also known by
+# its rule, its path and GitHub's fingerprint of the line.
+# found NUMBER FINGERPRINT [PATH]: one result, as the SARIF of an analysis has it.
+found() {
+  jq -cn --argjson n "$1" --arg f "$2" --arg p "${3:-src/a.ts}" --arg r "${RULE}" \
+    '{ruleId: $r, locations: [{physicalLocation: {artifactLocation: {uri: $p}, region: {startLine: 5}}}],
+      partialFingerprints: (if $f == "" then {} else {primaryLocationLineHash: $f} end),
+      properties: {"github/alertNumber": $n}}'
+}
+# results_in ID RESULT...: the SARIF of an analysis.
+results_in() {
+  local id="$1"
+  shift
+  printf '%s\n' "$@" | jq -s '{runs: [{tool: {driver: {name: "CodeQL"}}, results: .}]}' |
+    put "scanning/sarif/${id}.json"
+}
+# seen_on ALERT REF COMMIT: the alert with the place where GitHub last saw it.
+seen_on() {
+  jq -c --arg r "$2" --arg c "$3" \
+    '.most_recent_instance += {ref: $r, commit_sha: $c}' <<<"$1"
+}
+# other_number: a pull request on which the alert of the base has another number.
+# FINGERPRINT and PATH are those of the alert of the pull request.
+other_number() {
+  codeql
+  alerts "${PR_REF}" open "$(alert 6 high error "${2:-src/a.ts}")"
+  results_in 11 "$(found 6 "$1" "${2:-src/a.ts}")"
+}
+
+other_number abc:1
+analyses "${MAIN_REF}" "$(analysis 90 "${JS}" "${B}")"
+alerts "${MAIN_REF}" open "$(alert 1 high error)"
+results_in 90 "$(found 1 abc:1)"
+scanned
+assert "the same rule, path and fingerprint on the base is existing, whatever the number" codeql_row 0 0 1
+assert "and green" green
+
+other_number def:1
+analyses "${MAIN_REF}" "$(analysis 90 "${JS}" "${B}")"
+alerts "${MAIN_REF}" open "$(alert 1 high error)"
+results_in 90 "$(found 1 abc:1)"
+scanned
+assert "another fingerprint is a new alert" red_with "${RULE}"
+
+other_number abc:1 src/b.js
+analyses "${MAIN_REF}" "$(analysis 90 "${JS}" "${B}")"
+alerts "${MAIN_REF}" open "$(alert 1 high error)"
+results_in 90 "$(found 1 abc:1)"
+scanned
+assert "the same fingerprint in another file is a new alert" red_with "${RULE}"
+
+other_number ''
+analyses "${MAIN_REF}" "$(analysis 90 "${JS}" "${B}")"
+alerts "${MAIN_REF}" open "$(alert 1 high error)"
+results_in 90 "$(found 1 '')"
+scanned
+assert "without a fingerprint only the number counts" red_with "${RULE}"
+
+other_number abc:1
+analyses "${MAIN_REF}" "$(analysis 90 "${JS}" "${B}")"
+rm -f "${API}/scanning/sarif/90.json"
+scanned
+assert "an analysis of the base that cannot be read is red" \
+  summary "the CodeQL analyses of the base branch cannot be read"
+
+# The baseline holds numbers, so what each stands for is read where GitHub last
+# saw it. Here that is a branch that is neither side of the run.
+# baselined: a number of the baseline, seen on another branch.
+baselined() {
+  numbers "${M}" '[1]'
+  numbers "${B}" '[1]'
+  one "$(seen_on "$(alert 1 high error)" refs/heads/old "${S}")"
+  analyses refs_heads_old "$(analysis 80 "${JS}" "${S}")"
+  results_in 80 "$(found 1 abc:1)"
+}
+other_number abc:1
+baselined
+scanned
+assert "an alert that the baseline holds under another number is existing" codeql_row 0 0 1
+assert "and green" green
+
+other_number def:1
+baselined
+scanned
+assert "a changed line is not the alert of the baseline" red_with "${RULE}"
+
+# main_run: a run of main, where the alert of the baseline has a new number.
+main_run() {
+  fresh
+  tracked src/a.ts
+  analyses "${MAIN_REF}" "$(analysis 11 "${JS}" "${M}")"
+  alerts "${MAIN_REF}" open "$(alert 7 high error)"
+  results_in 11 "$(found 7 abc:1)"
+  baselined
+}
+main_run
+REF=refs/heads/main LANGUAGES="${JS}" schedule
+assert "the weekly run knows the alert of the baseline under its new number" green
+assert "as existing" codeql_row 0 0 1
+
+main_run
+rm "${API}/scanning/sarif/80.json"
+REF=refs/heads/main LANGUAGES="${JS}" schedule
+assert "when what a number stands for cannot be read, the alert counts as new" red_with "${RULE}"
+
+# A number that the change adds, for a finding that the base has under another.
+codeql
+analyses "${MAIN_REF}" "$(analysis 90 "${JS}" "${B}")"
+alerts "${MAIN_REF}" open "$(alert 1 high error)"
+results_in 90 "$(found 1 abc:1)"
+one "$(seen_on "$(alert 6 high error)" refs/heads/old "${S}")"
+analyses refs_heads_old "$(analysis 80 "${JS}" "${S}")"
+results_in 80 "$(found 6 abc:1)"
+numbers "${M}" '[6]'
+scanned
+assert "a number added for a finding that the base has under another number is right" green
+
 # What must be there for the verdict.
 codeql
 analyses "${PR_REF}" "$(analysis 11 "${JS}" "${B}")"
