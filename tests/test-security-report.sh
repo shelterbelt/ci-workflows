@@ -97,13 +97,15 @@ filter=''
 method=GET
 body=''
 path=''
+headers=''
+paginate=''
 while [ $# -gt 0 ]; do
   case "$1" in
     --jq) filter="$2"; shift ;;
     --method) method="$2"; shift ;;
-    -H) shift ;;
+    -H) headers="${headers} $2"; shift ;;
     -F) body="$2"; shift ;;
-    --paginate) ;;
+    --paginate) paginate=1 ;;
     *) path="$1" ;;
   esac
   shift
@@ -114,6 +116,7 @@ if [ "${method}" != GET ]; then
   cp "${body#body=@}" "${API}/comment"
   exit
 fi
+# The filter of --jq.
 missing() {
   echo "gh: Not Found (HTTP 404)" >&2
   exit 1
@@ -121,7 +124,60 @@ missing() {
 answer() {
   if [ -n "${filter}" ]; then jq -r -c "${filter}"; else cat; fi
 }
+# Code scanning, for CodeQL: the answers are in scanning/, one file per ref. A
+# file <name>.fails stands for an error of GitHub. GitHub answers 404 "no
+# analysis found" for a ref that was never analysed.
+param() {
+  local found
+  found="$(tr '&' '\n' <<<"${path#*\?}" | sed -n "s/^$1=//p")"
+  found="${found//%2F//}"
+  printf '%s' "${found}"
+}
+none() {
+  echo "gh: no analysis found (HTTP 404)" >&2
+  exit 1
+}
+broken() {
+  [ ! -f "$1.fails" ] || { echo "gh: Server Error (HTTP 500)" >&2; exit 1; }
+}
 case "${path}" in
+  */code-scanning/*)
+    name="${path%%\?*}"
+    name="${name#repos/owner/repo/code-scanning/}"
+    case "${name}" in
+      analyses | alerts)
+        [ "$(param tool_name)" = CodeQL ] || missing
+        ref="$(param ref)"
+        key="${API}/scanning/${name}/${ref//\//_}"
+        if [ "${name}" = analyses ]; then
+          broken "${key}"
+          [ -f "${key}.json" ] || none
+          answer <"${key}.json"
+          exit
+        fi
+        broken "${key}"
+        [ -f "${API}/scanning/analyses/${ref//\//_}.json" ] || none
+        key="${key}.$(param state)"
+        if [ -f "${key}.json" ]; then answer <"${key}.json"; else echo '[]' | answer; fi
+        [ -z "${paginate}" ] || [ ! -f "${key}.page2.json" ] || answer <"${key}.page2.json"
+        exit
+        ;;
+      alerts/*)
+        file="${API}/scanning/alert/${name#alerts/}.json"
+        [ -f "${file}" ] || missing
+        answer <"${file}"
+        exit
+        ;;
+      analyses/*)
+        [[ "${headers}" == *"Accept: application/sarif+json"* ]] || missing
+        file="${API}/scanning/sarif/${name#analyses/}.json"
+        [ -f "${file}" ] || missing
+        answer <"${file}"
+        exit
+        ;;
+    esac
+    missing
+    ;;
   */contents/*)
     ref="${path##*ref=}"
     file="${path#*/contents/}"
@@ -369,8 +425,12 @@ report() {
   : >"${TMP}/run/summary"
   : >"${TMP}/run/output"
   rm -f "${TEXT}"
+  mkdir -p "${TMP}/run/checkout"
   log="$(
+    cd "${TMP}/run/checkout" &&
     env PATH="${TMP}/bin:${PATH}" CALLS="${TMP}/run/calls" API="${API}" \
+      CODEQL_LANGUAGES="${LANGUAGES-}" GITHUB_REF="${REF-refs/pull/7/merge}" \
+      GITHUB_BASE_REF="${BASE_REF-main}" GIT_CEILING_DIRECTORIES="${TMP}" \
       RUNNER_TEMP="${TMP}/run/temp" GITHUB_STEP_SUMMARY="${TMP}/run/summary" \
       GITHUB_OUTPUT="${TMP}/run/output" GITHUB_REPOSITORY=owner/repo \
       GITHUB_SHA="${M}" GITHUB_RUN_ID=7 \
@@ -1297,10 +1357,413 @@ artifact security-xcode xcode-analyzer
 NEEDS="$(handed security-xcode "$(printf '0%.0s' {1..64})")" NAMES=security-xcode report
 assert "a result that is refused brings no line" no_summary "${LINE}"
 
+# --- CodeQL ---------------------------------------------------------------
+
+section "CodeQL"
+
+PR_REF=refs_pull_7_merge
+MAIN_REF=refs_heads_main
+JS=javascript-typescript
+RULE=js/command-line-injection
+
+# analysis ID LANGUAGE COMMIT [ERROR]: one entry of the list of analyses.
+analysis() {
+  jq -cn --argjson id "$1" --arg l "$2" --arg c "$3" --arg e "${4-}" \
+    '{id: $id, category: ("/language:" + $l), commit_sha: $c, error: $e,
+      created_at: "2026-12-27T00:00:00Z", tool: {name: "CodeQL"}}'
+}
+# analyses REF ENTRY...
+analyses() {
+  local ref="$1"
+  shift
+  printf '%s\n' "$@" | jq -cs . | put "scanning/analyses/${ref}.json"
+}
+# alert NUMBER SECURITY LEVEL [PATH] [LANGUAGE] [STATE]: one alert. SECURITY is
+# empty for a rule without a security severity.
+alert() {
+  jq -cn --argjson n "$1" --arg s "$2" --arg l "$3" --arg p "${4:-src/a.ts}" \
+    --arg c "${5:-${JS}}" --arg st "${6:-open}" --arg r "${RULE}" \
+    '{number: $n, state: $st, tool: {name: "CodeQL"},
+      rule: {id: $r, security_severity_level: (if $s == "" then null else $s end),
+        severity: $l, description: "Uncontrolled command line"},
+      most_recent_instance: {category: ("/language:" + $c), state: "open",
+        location: {path: $p, start_line: 5}}}'
+}
+# alerts REF STATE ALERT...
+alerts() {
+  local ref="$1" state="$2"
+  shift 2
+  printf '%s\n' "$@" | jq -cs . | put "scanning/alerts/${ref}.${state}.json"
+}
+# one ALERT: what GitHub answers when it is asked by its number.
+one() {
+  put "scanning/alert/$(jq -r .number <<<"$1").json" <<<"$1"
+}
+# extracted ID [ID-OF-THE-LIST [FILE...]]: the SARIF of an analysis.
+extracted() {
+  local id="$1" list="${2-}"
+  shift
+  [ $# -eq 0 ] || shift
+  jq -n --arg list "${list}" '
+    {runs: [{tool: {driver: {name: "CodeQL"}}, results: [],
+      invocations: [{toolExecutionNotifications:
+        (if $list == "" then [] else
+          [$ARGS.positional[] | {descriptor: {id: $list},
+            locations: [{physicalLocation: {artifactLocation: {uri: .}}}]}]
+        end)}]}]}' --args "$@" | put "scanning/sarif/${id}.json"
+}
+# numbers COMMIT LIST: a baseline that holds these CodeQL alert numbers.
+numbers() {
+  jq -n --argjson c "$2" '{schema: 1, created: "2026-12-01", findings: {trivy: []}, codeql: $c}' |
+    put "contents/$1/.github/security-baseline.json"
+}
+# tracked FILE...: the files of the checkout.
+tracked() {
+  local file
+  git init -q "${TMP}/run/checkout"
+  for file in "$@"; do
+    mkdir -p "$(dirname "${TMP}/run/checkout/${file}")"
+    echo x >"${TMP}/run/checkout/${file}"
+  done
+  git -C "${TMP}/run/checkout" add -A
+}
+# codeql: a pull request whose one language has an analysis of the commit and no
+# alert. The base has no analysis.
+codeql() {
+  fresh
+  tracked src/a.ts src/b.js training/x.py .github/workflows/ci.yml README.md
+  analyses "${PR_REF}" "$(analysis 11 "${JS}" "${M}")"
+  extracted 11
+}
+# scanned [VAR=VALUE]: a run with CodeQL.
+scanned() {
+  LANGUAGES="${LANGUAGES-${JS}}" report
+}
+codeql_row() {
+  grep -q -E "^\| codeql: .*\| $1 \| $2 \| $3 \|\$" "${TMP}/run/summary"
+}
+
+codeql
+alerts "${PR_REF}" open "$(alert 1 high error)"
+scanned
+assert "a new alert with a high security severity is red" red_with "${RULE}"
+assert "it is counted as new" codeql_row 1 0 0
+assert "it names the file and the line" line_with "| high | ${RULE}" "src/a.ts:5" "| yes |"
+assert "a line to accept it is offered with rule and path" summary "{\"id\": \"${RULE}\", \"path\": \"src/a.ts\""
+assert "the table says that CodeQL reports on changed code only" summary "on a pull request only what the change touches"
+
+codeql
+alerts "${PR_REF}" open "$(alert 1 critical warning)"
+scanned
+assert "critical is red too" red_with "${RULE}"
+
+codeql
+alerts "${PR_REF}" open "$(alert 1 medium error)"
+scanned
+assert "a medium security severity is listed and green, also with the level error" green
+assert "and counted" codeql_row 1 0 0
+assert "as one that does not block" line_with "| medium | ${RULE}" "| no |"
+
+codeql
+alerts "${PR_REF}" open "$(alert 1 '' error)"
+scanned
+assert "no security severity and the level error is red" red_with "${RULE}"
+
+codeql
+alerts "${PR_REF}" open "$(alert 1 '' warning)" "$(alert 2 '' note src/b.js)"
+scanned
+assert "no security severity and a lower level is listed and green" green
+assert "both are counted" codeql_row 2 0 0
+
+codeql
+alerts "${PR_REF}" open "$(alert 1 high error)"
+numbers "${M}" '[1]\'
+numbers "${B}" '[1]\'
+scanned
+assert "an alert in the baseline is green" green
+assert "and existing" codeql_row 0 0 1
+
+codeql
+analyses "${MAIN_REF}" "$(analysis 90 "${JS}" "${B}")"
+alerts "${PR_REF}" open "$(alert 1 high error)"
+alerts "${MAIN_REF}" open "$(alert 1 high error)"
+scanned
+assert "an alert that is open on the base branch is existing" codeql_row 0 0 1
+assert "and green" green
+
+codeql
+analyses "${MAIN_REF}" "$(analysis 90 "${JS}" "${B}")"
+alerts "${PR_REF}" open "$(alert 2 high error)"
+alerts "${MAIN_REF}" open "$(alert 1 high error)"
+scanned
+assert "an alert that the base branch does not have is new" red_with "${RULE}"
+
+codeql
+alerts "${PR_REF}" open "$(alert 1 high error)"
+accept "${M}" "$(entry "${RULE}" src/a.ts)"
+scanned
+assert "an alert accepted by rule and path is accepted" codeql_row 0 1 0
+assert "and green" green
+
+codeql
+alerts "${PR_REF}" open "$(alert 1 high error)"
+numbers "${M}" '[1]\'
+numbers "${B}" '[1]\'
+accept "${M}" "$(entry "${RULE}" src/a.ts 2026-12-01)"
+scanned
+assert "an expired entry turns it red, also when the baseline has it" red_with "accept entries have expired"
+
+codeql
+alerts "${PR_REF}" open "$(alert 1 high error)"
+accept "${M}" "$(entry "${RULE}" src/other.ts)"
+scanned
+assert "an entry for another path does not accept it" red_with "${RULE}"
+
+codeql
+alerts "${PR_REF}" dismissed "$(alert 1 high error src/a.ts "${JS}" dismissed)"
+scanned
+assert "an alert dismissed in GitHub's interface is still judged as open" red_with "${RULE}"
+assert "it is new" codeql_row 1 0 0
+
+# The numbers that the change adds to the baseline.
+codeql
+analyses "${MAIN_REF}" "$(analysis 90 "${JS}" "${B}")"
+alerts "${MAIN_REF}" open "$(alert 7 high error)"
+one "$(alert 7 high error)"
+numbers "${M}" '[7]\'
+scanned
+assert "a number added for an alert that is open on the base branch is right" green
+
+codeql
+analyses "${MAIN_REF}" "$(analysis 90 "${JS}" "${B}")"
+one "$(alert 7 high error src/untouched.ts)"
+numbers "${M}" '[7]\'
+scanned
+assert "a number added for an alert that an analysed base does not have is red" \
+  red_with "the baseline adds 1 entries without proof"
+assert "and the number is named" summary "the baseline adds 7 (codeql)"
+
+codeql
+analyses "${MAIN_REF}" "$(analysis 90 "${JS}" "${B}")"
+alerts "${MAIN_REF}" dismissed "$(alert 7 high error src/a.ts "${JS}" dismissed)"
+one "$(alert 7 high error)"
+numbers "${M}" '[7]\'
+scanned
+assert "an alert dismissed on the base branch is one that the base has" green
+
+codeql
+one "$(alert 7 high error src/untouched.ts)"
+numbers "${M}" '[7]\'
+scanned
+assert "while the base has no analysis, a number for a file the change does not touch is right" green
+assert "the alert is asked for by its number" called "code-scanning/alerts/7"
+
+codeql
+one "$(alert 7 high error package-lock.json)"
+numbers "${M}" '[7]\'
+scanned
+assert "while the base has no analysis, a number for a touched file is red" summary "the baseline adds 7 (codeql)"
+assert "it turns the run red" red
+
+codeql
+analyses "${MAIN_REF}" "$(analysis 90 python "${B}")"
+one "$(alert 7 high error src/untouched.ts)"
+numbers "${M}" '[7]\'
+scanned
+assert "a base with no analysis of that language has no analysis for this purpose" green
+
+codeql
+numbers "${M}" '[7]\'
+scanned
+assert "a number that cannot be read is red" summary "the baseline adds 7 (codeql)"
+assert "it turns the run red as well" red
+
+codeql
+one "$(alert 7 high error src/untouched.ts | jq '.tool.name = "Semgrep"')"
+numbers "${M}" '[7]\'
+scanned
+assert "a number of an alert of another tool is red" summary "the baseline adds 7 (codeql)"
+
+codeql
+one "$(alert 7 high error src/untouched.ts)"
+jq -n --argjson f "$(jq -n '[range(300) | {filename: "f\(.)"}]')" \
+  '{status: "ahead", total_commits: 1, files: $f}' | put "compare/${B}...${M}.json"
+numbers "${M}" '[7]\'
+scanned
+assert "with a list of changed files that is cut off, the number is not proven" summary "the baseline adds 7 (codeql)"
+
+# pushed_codeql: a push to main whose commit has an analysis.
+pushed_codeql() {
+  pushed
+  tracked src/a.ts
+  analyses "${MAIN_REF}" "$(analysis 11 "${JS}" "${M}")"
+  extracted 11
+  numbers "${M}" '[7]\'
+  one "$(alert 7 high error "$1")"
+  alerts "${MAIN_REF}" open "$(alert 7 high error "$1")"
+}
+pushed_codeql src/a.ts
+REF=refs/heads/main LANGUAGES="${JS}" push
+assert "on a push, a number added for an open alert of an untouched file is right" green
+pushed_codeql package-lock.json
+REF=refs/heads/main LANGUAGES="${JS}" push
+assert "on a push, a number added for a touched file is red" summary "the baseline adds 7 (codeql)"
+
+codeql
+alerts "${PR_REF}" open "$(alert 1 high error)"
+numbers "${M}" '[]\'
+numbers "${B}" '[1]\'
+scanned
+assert "a number that the change removes still counts until it is merged" green
+assert "and the removal is listed" summary "removed: codeql: 1"
+
+# What must be there for the verdict.
+codeql
+analyses "${PR_REF}" "$(analysis 11 "${JS}" "${B}")"
+scanned
+assert "no analysis of the exact commit is red" red
+assert "the language is named" summary "CodeQL has no finished analysis of this commit for ${JS}"
+assert "it waits for an analysis that is not there yet" called "sleep"
+
+codeql
+rm "${API}/scanning/analyses/${PR_REF}.json"
+scanned
+assert "a ref that was never analysed is red" summary "CodeQL has no finished analysis of this commit for ${JS}"
+
+codeql
+LANGUAGES="${JS} python" scanned
+assert "one language of two without an analysis is red" \
+  summary "CodeQL has no finished analysis of this commit for python"
+assert "and only that one is named" no_summary "analysis of this commit for ${JS}"
+
+codeql
+analyses "${PR_REF}" "$(analysis 11 "${JS}" "${M}" 'out of memory')"
+scanned
+assert "an analysis with an error is red" summary "the CodeQL analysis of ${JS} ended with an error"
+assert "it is red" red
+
+codeql
+printf '' | put "scanning/analyses/${PR_REF}.fails"
+scanned
+assert "a list of analyses that cannot be read is red" summary "the CodeQL analyses of this run cannot be read"
+assert "it is red as well" red
+
+codeql
+printf '' | put "scanning/alerts/${PR_REF}.fails"
+scanned
+assert "alerts that cannot be read are red" summary "the CodeQL alerts of this run cannot be read"
+
+codeql
+analyses "${MAIN_REF}" "$(analysis 90 "${JS}" "${B}")"
+printf '' | put "scanning/alerts/${MAIN_REF}.fails"
+scanned
+assert "alerts of the base branch that cannot be read are red" \
+  summary "the CodeQL alerts of the base branch cannot be read"
+
+codeql
+printf '' | put "scanning/analyses/${MAIN_REF}.fails"
+scanned
+assert "analyses of the base branch that cannot be read are red" \
+  summary "the CodeQL analyses of the base branch cannot be read"
+
+codeql
+rm "${API}/scanning/sarif/11.json"
+scanned
+assert "an analysis that cannot be read is red" summary "the CodeQL analysis of ${JS} cannot be read"
+
+codeql
+LANGUAGES=cobol scanned
+assert "a language that is not known is red" summary "codeql-languages holds a name that is not a CodeQL language"
+
+codeql
+analyses "${PR_REF}" "$(analysis 11 go "${M}")"
+LANGUAGES=go scanned
+assert "a language with no file is red" summary "CodeQL read no go file"
+assert "a run with such a language is red" red
+
+codeql
+alerts "${PR_REF}" open "$(alert 1 medium warning)"
+printf '%s\n' "$(alert 2 high error src/b.js)" | jq -cs . | put "scanning/alerts/${PR_REF}.open.page2.json"
+scanned
+assert "more than one page of alerts: all are read" codeql_row 2 0 0
+assert "and the one of the second page turns the run red" red_with "${RULE}"
+
+# The number of files.
+codeql
+extracted 11 js/diagnostics/successfully-extracted-files src/a.ts src/b.js src/c.js src/a.ts
+scanned
+assert "the number of files comes from the analysis when GitHub returns it" summary "${JS}: 3 files"
+assert "and the report says so" summary "as CodeQL says it read them"
+
+codeql
+scanned
+assert "else the tracked files of the language are counted" summary "${JS}: 2 tracked files"
+assert "and the report says so" summary "tracked files; GitHub does not say how many CodeQL read"
+
+codeql
+analyses "${PR_REF}" "$(analysis 11 "${JS}" "${M}")" "$(analysis 12 actions "${M}")" \
+  "$(analysis 13 python "${M}")"
+extracted 12
+extracted 13
+LANGUAGES="${JS} python actions" scanned
+assert "each language has its own count" line_with "| codeql:" "${JS}: 2 tracked files" \
+  "python: 1 tracked files" "actions: 1 tracked files"
+assert "the log states them" logged "examined python: 1 tracked files"
+assert "a run with three analysed languages and no alert is green" green
+
+# What may not speak for CodeQL.
+codeql
+alerts "${PR_REF}" open "$(alert 1 high error)"
+printf '1 security-codeql-%s\n' "${JS}" >"${API}/uploads"
+scanned
+assert "an artifact security-codeql-<language> in the run has no effect" red_with "${RULE}"
+assert "it is not fetched" not_called "actions/artifacts"
+
+codeql
+results '' '' '.scanner = "codeql"'
+scanned
+assert "a result file that names itself codeql is refused" summary "a result file may not speak for CodeQL"
+
+codeql
+alerts "${PR_REF}" open "$(alert 5 high error)" "$(alert 3 low note src/b.js)"
+scanned
+assert "the candidate holds the alert numbers" test \
+  "$(jq -c .codeql "$(sed -n 's/^candidate=//p' "${TMP}/run/output")")" = '[3,5]'
+assert "and no codeql keys among the findings" test \
+  "$(jq -c '.findings | has("codeql")' "$(sed -n 's/^candidate=//p' "${TMP}/run/output")")" = false
+
+# A run outside a pull request.
+# dispatched: a run started by hand on main.
+dispatched() {
+  fresh
+  tracked src/a.ts
+  analyses "${MAIN_REF}" "$(analysis 11 "${JS}" "${M}")"
+  extracted 11
+  alerts "${MAIN_REF}" open "$(alert 1 high error)"
+}
+dispatched
+numbers "${M}" '[1]\'
+REF=refs/heads/main LANGUAGES="${JS}" schedule workflow_dispatch
+assert "a run outside a pull request lists the known alerts and is green" green
+assert "as existing" codeql_row 0 0 1
+assert "the table does not speak of changed code" no_summary "only what the change touches"
+dispatched
+REF=refs/heads/main LANGUAGES="${JS}" schedule
+assert "an alert that is not in the baseline turns the weekly run red" red_with "${RULE}"
+
+fresh
+report
+assert "without codeql-languages code scanning is not asked" not_called "code-scanning"
+assert "and there is no row for it" no_summary "codeql:"
+
 # --- the action -----------------------------------------------------------
 
 section "the action"
 
+assert "codeql-languages is empty by default" \
+  test "$(sed -n '/^  codeql-languages:/,/^  [a-z-]*:$/p' "${ACTION}" | grep -c -F "default: ''")" -eq 1
+# shellcheck disable=SC2016 # the text is looked for as it is written
+assert "and reaches the script through env" grep -q -F 'CODEQL_LANGUAGES: ${{ inputs.codeql-languages }}' "${ACTION}"
 assert "a caller cannot set the date" grep -q -E "^ +SECURITY_TODAY: ''$" "${ACTION}"
 assert "no artifact is named by default" grep -q -E "^ +default: ''$" "${ACTION}"
 assert "the text of the comment is uploaded as security-comment" grep -q -E '^ +name: security-comment$' "${ACTION}"

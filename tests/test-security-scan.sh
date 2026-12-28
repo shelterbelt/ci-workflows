@@ -479,6 +479,8 @@ scan() {
         MAVEN_PACKAGES="${MAVEN_PACKAGES:-}" MAVEN_FILES_HOME="${MAVEN_FILES_HOME:-}" \
         MAVEN_FILES_ERROR="${MAVEN_FILES_ERROR:-}" UVSUM="${UVSUM:-${UV_SHA256}}" \
         GITHUB_REPOSITORY="${GITHUB_REPOSITORY_OF_TEST-example-owner/app}" \
+        DEPENDENCY_REVIEW="${DEPENDENCY_REVIEW:-}" \
+        DEPENDENCY_REVIEW_EXPECTED="${DEPENDENCY_REVIEW_EXPECTED-false}" \
         bash "${SCRIPT}" >"${TMP}/run/log" 2>&1
   )
   status=$?
@@ -1652,6 +1654,118 @@ sys.exit(0 if lines and all("==" in x and "--hash=sha256:" in x for x in lines)
 
 assert "every package is fixed by version and hash, and mobsfscan is 1.2.0" requirements_are_pinned
 
+# --- GitHub's dependency review -------------------------------------------
+
+section "dependency review"
+
+# change NAME SEVERITY GHSA [MANIFEST] [ECOSYSTEM] [TYPE] [VERSION]: one entry
+# of the output vulnerable-changes of actions/dependency-review-action.
+change() {
+  jq -cn --arg n "$1" --arg s "$2" --arg g "$3" --arg m "${4:-package-lock.json}" \
+    --arg e "${5:-npm}" --arg t "${6:-added}" --arg v "${7:-1.0.0}" \
+    '{change_type: $t, manifest: $m, ecosystem: $e, name: $n, version: $v, scope: "runtime",
+      vulnerabilities: [{severity: $s, advisory_ghsa_id: $g, advisory_summary: "Review title",
+        advisory_url: ("https://github.com/advisories/" + $g)}]}'
+}
+# review CHANGE...: the whole output.
+review() {
+  printf '%s\n' "$@" | jq -cs .
+}
+# reviewed OUTPUT: a pull request on which the action expects the output.
+reviewed() {
+  DEPENDENCY_REVIEW="$1" DEPENDENCY_REVIEW_EXPECTED=true scan
+}
+# FINDINGS: rule, other ids, key, severity and count of each finding of the head.
+FINDINGS='[.head.findings[] | [.rule, .also, .key, .severity, .count]]'
+
+fresh
+merged
+report head ".Results[0].Vulnerabilities = [$(vulnerability CVE-1 HIGH)]"
+reviewed "$(review "$(change a high GHSA-x)")"
+assert "dependency review: the scan ends with a result without errors" no_errors
+assert "a vulnerability that Trivy and dependency review both report is one finding with both ids" \
+  is "${FINDINGS}" '[["CVE-1",["GHSA-x"],"package-lock.json|a|CVE-1","high",1]]'
+
+fresh
+merged
+report head ".Results[0].Vulnerabilities = [$(vulnerability CVE-1 MEDIUM)]"
+reviewed "$(review "$(change a critical GHSA-x)")"
+assert "where the two differ, the higher severity counts" \
+  is "${FINDINGS}" '[["CVE-1",["GHSA-x"],"package-lock.json|a|CVE-1","critical",1]]'
+
+fresh
+merged
+reviewed "$(review "$(change b critical GHSA-y)" "$(change c moderate GHSA-z)")"
+assert "what only dependency review reports is a finding of its own" \
+  is "${FINDINGS}" '[["GHSA-y",[],"package-lock.json|b|GHSA-y","critical",1],["GHSA-z",[],"package-lock.json|c|GHSA-z","medium",1]]'
+assert "it names the manifest, the package and the title of the advisory" \
+  is '[.head.findings[0] | .path, .package, .title]' '["package-lock.json","b","Review title"]'
+assert "it is not in what the change is compared with" is '.base.findings' '[]'
+
+fresh
+merged
+reviewed "$(review "$(change b high GHSA-y package-lock.json npm added 1.0.0)" \
+  "$(change b high GHSA-y package-lock.json npm added 2.0.0)")"
+assert "two added versions with one advisory are one finding" \
+  is "${FINDINGS}" '[["GHSA-y",[],"package-lock.json|b|GHSA-y","high",1]]'
+
+fresh
+merged
+report head '.Results += [{Target: "requirements.txt", Class: "lang-pkgs", Type: "pip",
+  Packages: [{ID: "Flask_Cors@1", Name: "Flask_Cors"}],
+  Vulnerabilities: [{VulnerabilityID: "CVE-9", VendorIDs: ["GHSA-p"], PkgName: "Flask_Cors",
+    PkgID: "Flask_Cors@1", Severity: "HIGH", Title: "T"}]}]'
+reviewed "$(review "$(change flask-cors high GHSA-p requirements.txt pip)")"
+assert "a Python package is the same however its name is written" \
+  is "${FINDINGS}" '[["CVE-9",["GHSA-p"],"requirements.txt|Flask_Cors|CVE-9","high",1]]'
+
+fresh
+merged
+reviewed "$(review "$(change b high GHSA-y package-lock.json npm removed)")"
+assert "a removed package is no finding" is "${FINDINGS}" '[]'
+assert "and no error" no_errors
+
+fresh
+merged
+reviewed '[]'
+assert "a review that found nothing is no error" no_errors
+
+fresh
+merged
+reviewed ''
+assert "on a pull request, no output of a review that is expected is an error" \
+  error "the dependency review gave no output"
+
+fresh
+merged
+scan
+assert "without saying that a review is expected, none is no error" no_errors
+
+fresh
+EVENT=push BEFORE="$(in_repo rev-parse HEAD)"
+write version.txt pushed
+commit pushed
+EVENT=push BEFORE="${BEFORE}" reviewed ''
+assert "a run that is not a pull request has no review and no error" no_errors
+BEFORE=''
+
+fresh
+reviewed_output='not a list'
+merged
+reviewed "${reviewed_output}"
+assert "an output that cannot be read is an error" error "the output of the dependency review cannot be read"
+
+fresh
+merged
+reviewed '[{"change_type": "added"}]'
+assert "an entry without its fields is an error" error "the output of the dependency review cannot be read"
+
+fresh
+merged
+DEPENDENCY_REVIEW_EXPECTED=yes scan
+assert "dependency-review-expected must be true or false" test "${status}" -ne 0
+assert "and the message says so" logged "dependency-review-expected must be true or false"
+
 # --- the action -----------------------------------------------------------
 
 section "the action"
@@ -1681,6 +1795,14 @@ assert "every new input reaches a script through env" test \
   "$(grep -c -E '(ONLY|PYTHON_VERSION|TFVARS|MAVEN_PACKAGES): \$\{\{ inputs\.(only|python-version|tfvars|maven-packages) \}\}' "${ACTION}")" -eq 4
 assert "code-rules has no default" test -z "$(sed -n '/^  code-rules:/,/^  exclude:/p' "${ACTION}" | grep -E '^ *default:')"
 assert "the inputs reach the script through env" test "$(grep -c -E 'CODE_RULES: \$\{\{ inputs.code-rules \}\}|EXCLUDE: \$\{\{ inputs.exclude \}\}' "${ACTION}")" -eq 2
+# shellcheck disable=SC2016 # the text is looked for as it is written
+assert "the output of dependency review reaches the script through env" \
+  in_step scan 'DEPENDENCY_REVIEW: ${{ inputs.dependency-review }}'
+# shellcheck disable=SC2016
+assert "and whether it is expected" \
+  in_step scan 'DEPENDENCY_REVIEW_EXPECTED: ${{ inputs.dependency-review-expected }}'
+assert "no review is expected by default" test \
+  "$(sed -n '/^  dependency-review-expected:/,/^  [a-z-]*:$/p' "${ACTION}" | grep -c -F "default: 'false'")" -eq 1
 # shellcheck disable=SC2016 # the text is looked for as it is written
 assert "the folder of the results is its output" grep -q -F 'value: ${{ steps.scan.outputs.results }}' "${ACTION}"
 
