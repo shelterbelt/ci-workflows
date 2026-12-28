@@ -85,7 +85,8 @@ esac
 EOF
 
 # The scanners that run in a container. It answers with the prepared report of
-# the side whose folder is mounted on /src, and keeps a copy of what it was shown.
+# the scanner and of the side whose folder is mounted on /src, and keeps a copy
+# of what it was shown. Without a prepared report it has found nothing.
 cat >"${TMP}/bin/docker" <<'EOF'
 #!/usr/bin/env bash
 echo "docker $*" >>"${CALLS}"
@@ -94,10 +95,18 @@ if [ "$1" = pull ]; then
   exit
 fi
 src=''
+cfg=''
 previous=''
+files=()
+after=''
 for argument in "$@"; do
+  [ -z "${after}" ] || files+=("${argument#./}")
+  [ "${argument}" != -- ] || after=1
   if [ "${previous}" = -v ]; then
-    case "${argument}" in *:/src:ro) src="${argument%:/src:ro}" ;; esac
+    case "${argument}" in
+      *:/src:ro) src="${argument%:/src:ro}" ;;
+      *:/cfg:ro) cfg="${argument%:/cfg:ro}" ;;
+    esac
   fi
   previous="${argument}"
 done
@@ -108,18 +117,33 @@ case " $* " in
     echo "total ${TOTAL_RULES:-1074}"
     # shellcheck disable=SC2086
     printf '%s\n' ${SECRET_RULES-generic.secrets.a generic.secrets.b}
+    exit 0
     ;;
-  *" semgrep scan "*)
-    side="$(basename "${src}")"
-    mkdir -p "${SEEN}/semgrep-${side}"
-    cp -R "${src}/." "${SEEN}/semgrep-${side}/"
-    cat "${REPORTS}/semgrep-${side}.json" 2>/dev/null
-    [ "${side}" != "${SEMGREP_FAILS_ON:-}" ] || exit 2
-    ;;
+  *" semgrep scan --config /own/config-rules.yml "*) tool=compose ;;
+  *" semgrep scan "*) tool=semgrep ;;
+  *koalaman/shellcheck*) tool=shellcheck ;;
+  *zizmorcore/zizmor*) tool=zizmor ;;
   *) exit 99 ;;
 esac
+side="$(basename "${src}")"
+mkdir -p "${SEEN}/${tool}-${side}"
+cp -R "${src}/." "${SEEN}/${tool}-${side}/"
+[ -z "${cfg}" ] || cp "${cfg}/zizmor.yml" "${SEEN}/${tool}-${side}.config"
+report="${REPORTS}/${tool}-${side}.json"
+if [ -f "${report}" ]; then
+  cat "${report}"
+else
+  case "${tool}" in
+    compose) jq -n '{results: [], errors: [], paths: {scanned: $ARGS.positional}}' --args ${files[@]+"${files[@]}"} ;;
+    shellcheck) echo '{"comments": []}' ;;
+    zizmor) echo '[]' ;;
+  esac
+fi
+status_name="$(printf '%s' "${tool}" | tr '[:lower:]' '[:upper:]')_STATUS"
+fails_name="$(printf '%s' "${tool}" | tr '[:lower:]' '[:upper:]')_FAILS_ON"
+[ "${side}" != "${!fails_name:-}" ] || exit 2
+exit "${!status_name:-0}"
 EOF
-
 cat >"${TMP}/bin/sha256sum" <<'EOF'
 #!/usr/bin/env bash
 echo "${SUM}  $1"
@@ -244,6 +268,7 @@ scan() {
         EVENT="${EVENT:-pull_request}" REF_TYPE="${REF_TYPE:-branch}" \
         BEFORE="${BEFORE:-}" PR_HEAD_SHA="${PR_HEAD_SHA-${head_of_pr:-}}" \
         CODE_RULES="${CODE_RULES-false}" EXCLUDE="${EXCLUDE:-}" \
+        GITHUB_REPOSITORY="${GITHUB_REPOSITORY_OF_TEST-example-owner/app}" \
         bash "${SCRIPT}" >"${TMP}/run/log" 2>&1
   )
   status=$?
@@ -341,7 +366,11 @@ not_examined() {
 }
 
 not_examined "a Dockerfile without a result is an error" images/Dockerfile.dev 'FROM alpine' images/Dockerfile.dev
-not_examined "a Compose file is an error" compose.yaml 'services: {}' compose.yaml
+fresh
+write compose.yaml 'services: {}'
+merged
+scan
+assert "a Compose file is not missed by Trivy, which does not read it" no_errors
 not_examined "a Terraform folder without a result is an error" infra/main.tf 'locals {}' "Terraform folder infra"
 not_examined "a second lockfile that was not read is an error" web/package-lock.json "${LOCK}" web/package-lock.json
 not_examined "dependencies without a lockfile are an error" web/package.json '{"dependencies": {"a": "1"}}' web/package.json
@@ -646,6 +675,236 @@ code_repo
 EVENT=schedule code_scan
 assert "a scheduled run scans the head alone" is '[.base, (.errors | length)]' '[null,0]'
 assert "once" test "$(grep -c 'semgrep scan' "${TMP}/run/calls")" -eq 1
+
+# --- Compose files and port blocks ----------------------------------------
+
+# tool_scan SCANNER: a run after which "result" is that scanner's.
+tool_scan() {
+  scan
+  result="${results}/$1.json"
+}
+
+# read_files SCANNER SIDE SCANNED [RESULTS] [ERRORS]: the report of the own rules.
+rules_report() {
+  local scanned="$2" results_="${3:-[]}" errors="${4:-[]}"
+  # shellcheck disable=SC2086
+  jq -n --argjson r "${results_}" --argjson e "${errors}" \
+    '{results: $r, errors: $e, paths: {scanned: $ARGS.positional}}' --args ${scanned} \
+    >"${TMP}/run/reports/compose-$1.json"
+}
+own_hit() {
+  printf '{"check_id": "own.%s", "path": "%s", "start": {"line": %s}, "end": {"line": %s}, "extra": {"severity": "ERROR", "message": "M", "lines": "requires login"}}' \
+    "$1" "$2" "$3" "$3"
+}
+
+section "Compose files and port blocks: what is read"
+
+COMPOSE_FILES='.devcontainer/docker-compose.yml compose.yaml deploy/docker-compose.prod.yml roles/x/docker-compose.yml.j2'
+
+compose_repo() {
+  fresh
+  local file
+  for file in ${COMPOSE_FILES}; do
+    write "${file}" 'services: {}'
+  done
+  write .github/workflows/compose.yml 'name: not a Compose file'
+  write infra/main.tf 'locals {}'
+  write .semgrepignore '*'
+  merged
+  report head ".Results += [$(config infra terraform)]"
+  report base ".Results += [$(config infra terraform)]"
+}
+
+compose_repo
+tool_scan compose
+assert "also in a public repository, where code-rules is false" test "${status}" -eq 0 -a -s "${result}"
+assert "it has no errors" no_errors
+assert "Compose files at any depth and Terraform files are counted" is '.head.examined' \
+  '[{"path":"Compose files","count":4,"unit":"files"},{"path":"Terraform files","count":1,"unit":"files"}]'
+assert "it is given each of them by name" called "-- ./.devcontainer/docker-compose.yml ./compose.yaml ./deploy/docker-compose.prod.yml ./infra/main.tf ./roles/x/docker-compose.yml.j2"
+assert "with the rules of this action" called "${REPO_ROOT}/security-scan/config-rules.yml:/own/config-rules.yml:ro"
+assert "a comment cannot switch a rule off" called "--disable-nosem"
+assert "without a network, on a copy it cannot write" test "$(grep -c -e '--network none.*/plain/head:/src:ro.*/own/config-rules.yml' "${TMP}/run/calls")" -eq 1
+assert "a committed .semgrepignore does not reach the copy" test ! -s "${TMP}/run/seen/compose-head/.semgrepignore"
+assert "it compares with the base" is '[.scanner, .compare, (.base | type)]' '["compose","base","object"]'
+
+compose_repo
+EXCLUDE='deploy' tool_scan compose
+assert "an exclusion is for the code scanners, not for settings" is '.head.examined[0].count' 4
+
+compose_repo
+rules_report head "${COMPOSE_FILES} infra/main.tf" "[$(own_hit compose-privileged compose.yaml 1), $(own_hit compose-privileged compose.yaml 1)]"
+tool_scan compose
+assert "a finding is high, keyed by path and rule with a count" is \
+  '[.head.findings[] | [.key, .severity, .count]]' '[["compose.yaml|compose-privileged","high",2]]'
+
+compose_repo
+rules_report head ".devcontainer/docker-compose.yml compose.yaml infra/main.tf roles/x/docker-compose.yml.j2"
+tool_scan compose
+assert "a tracked Compose file that was not read is an error that names it" error "did not examine 1 file: deploy/docker-compose.prod.yml"
+
+compose_repo
+rules_report head "${COMPOSE_FILES} infra/main.tf" '[]' '[{"level": "warn", "type": "Syntax error", "path": "compose.yaml"}]'
+tool_scan compose
+assert "a Compose file that could not be parsed is an error" error "could not read all of compose.yaml (Syntax error)"
+
+compose_repo
+COMPOSE_FAILS_ON=head tool_scan compose
+assert "a status that is not 0 is an error" error "the rules ended with status 2 on the head"
+
+compose_repo
+COMPOSE_FAILS_ON=base tool_scan compose
+assert "also on the base" error "the rules ended with status 2 on the base"
+assert "and the base is null" is .base null
+
+compose_repo
+PULL_FAILS=1 tool_scan compose
+assert "an image that cannot be pulled is an error" error "image of Semgrep could not be pulled"
+
+fresh
+merged
+tool_scan compose
+assert "without such files the rules are not run" not_called "/own/config-rules.yml"
+assert "and 0 is stated" is '.head.examined' \
+  '[{"path":"Compose files","count":0,"unit":"files"},{"path":"Terraform files","count":0,"unit":"files"}]'
+assert "with an empty base, which is not the same as none" is '[.base.findings, .errors]' '[[],[]]'
+
+# --- shell scripts --------------------------------------------------------
+
+section "shell scripts"
+
+# comment FILE LINE LEVEL CODE
+comment() {
+  printf '{"file": "./%s", "line": %s, "level": "%s", "code": %s, "message": "M"}' "$1" "$2" "$3" "$4"
+}
+
+shell_repo() {
+  fresh
+  write a.sh $'echo $1\n# shellcheck disable=SC2045\nfor f in $(ls); do :; done\n#shellcheck source=x disable=SC1090\n. "$f"'
+  write bin/tool $'#!/usr/bin/env bash\necho'
+  write old/z.sh 'echo'
+  write run.zsh $'#!/bin/zsh\necho'
+  write notes.py $'#!/usr/bin/env python3\nprint()'
+  ln -s a.sh "${REPO}/link.sh"
+  merged
+}
+
+shell_repo
+tool_scan shellcheck
+assert "shell scripts are found as the action shellcheck finds them" called "-- ./a.sh ./bin/tool ./old/z.sh"
+assert "no link, no zsh and no other script" not_called "./run.zsh"
+assert "their number is stated" is '.head.examined' '[{"path":"shell scripts","count":3,"unit":"files"}]'
+assert "with the image of the action shellcheck" called "$(sed -n "s/^image='\(.*\)'.*/\1/p" "${REPO_ROOT}/shellcheck/shellcheck.sh")"
+assert "no settings file of the repository" called "--norc"
+assert "the report as JSON" called "-f json1"
+assert "without a network, on a copy it cannot write" test "$(grep -c -e '--network none.*/head:/src:ro.*koalaman' "${TMP}/run/calls")" -eq 1
+assert "a comment cannot switch a check off in the copy" test -z "$(grep -E '^ *# *shellcheck [^#]*disable=' "${TMP}/run/seen/shellcheck-head/a.sh")"
+assert "the checkout itself is not changed" test -z "$(in_repo status --porcelain)"
+
+shell_repo
+jq -n "{comments: [$(comment a.sh 1 error 2045), $(comment a.sh 3 warning 2034), $(comment a.sh 5 info 2086), $(comment bin/tool 2 style 2006)]}" \
+  >"${TMP}/run/reports/shellcheck-head.json"
+SHELLCHECK_STATUS=1 tool_scan shellcheck
+assert "level error is high, warning medium, the rest low" is \
+  '[.head.findings[] | [.rule, .severity, .line]]' '[["SC2045","high",1],["SC2034","medium",3],["SC2086","low",5],["SC2006","low",2]]'
+assert "the key holds the rule, the path and a hash of the flagged line" is \
+  '.head.findings[0].key' "\"SC2045|a.sh|$(line_hash 'echo $1')\""
+assert "status 1, which is for findings, is no error" no_errors
+
+shell_repo
+EXCLUDE=old tool_scan shellcheck
+assert "an excluded folder is left out of shell scripts too" is '[.head.examined[0].count, .excluded]' '[2,["old (1 file)"]]'
+
+shell_repo
+SHELLCHECK_STATUS=2 tool_scan shellcheck
+assert "a file that shellcheck could not work on is an error" error "shellcheck ended with status 2 on the head"
+
+shell_repo
+echo 'no' >"${TMP}/run/reports/shellcheck-head.json"
+tool_scan shellcheck
+assert "an unreadable report is an error" error "no readable report of the head"
+assert "and the line says that the scan failed" is '.head.examined' '[{"path":"shell scripts (the scan failed)","count":0,"unit":"files"}]'
+
+fresh
+merged
+tool_scan shellcheck
+assert "without shell scripts shellcheck is not run" not_called "koalaman"
+assert "and 0 is stated" is '.head.examined' '[{"path":"shell scripts","count":0,"unit":"files"}]'
+
+# --- workflows ------------------------------------------------------------
+
+section "workflows"
+
+# zizmor_hit IDENT PATH ROW SEVERITY [IGNORED]
+zizmor_hit() {
+  printf '{"ident": "%s", "desc": "D", "determinations": {"severity": "%s"}, "ignored": %s, "locations": [{"symbolic": {"kind": "Primary", "key": {"Local": {"verbatim_path": "./%s"}}}, "concrete": {"location": {"start_point": {"row": %s}}}}]}' \
+    "$1" "$4" "${5:-false}" "$2" "$3"
+}
+
+workflow_files() {
+  fresh
+  write .github/workflows/ci.yml $'name: ci\non: push\nx: y  # zizmor: ignore[template-injection]'
+  write tools/build/action.yml 'name: a'
+  write .github/dependabot.yml 'version: 2'
+  write docs/action.yaml.md 'not one'
+}
+workflow_repo() {
+  workflow_files
+  merged
+}
+
+workflow_repo
+tool_scan zizmor
+assert "workflows, actions and the Dependabot settings are read" called "-- ./.github/dependabot.yml ./.github/workflows/ci.yml ./tools/build/action.yml"
+assert "their number is stated" is '.head.examined' '[{"path":"workflow and action files","count":3,"unit":"files"}]'
+assert "with zizmor fixed by digest" called "ghcr.io/zizmorcore/zizmor@sha256:ecd3ffe6158de1322e05a044ed43749bee12b1dccb7e1a7859bc6ac4b2a1c516"
+assert "offline" called "--offline"
+assert "without a network, on a copy it cannot write" test "$(grep -c -e '--network none.*/head:/src:ro.*zizmorcore' "${TMP}/run/calls")" -eq 1
+assert "the owner's shared actions may be named by a tag" grep -q -F '"example-owner/ci-workflows/*": ref-pin' "${TMP}/run/seen/zizmor-head.config"
+assert "every other action needs a commit" grep -q -F '"*": hash-pin' "${TMP}/run/seen/zizmor-head.config"
+assert "a comment cannot switch an audit off in the copy" test -z "$(grep -F 'zizmor: ignore' "${TMP}/run/seen/zizmor-head/.github/workflows/ci.yml")"
+assert "nothing is left out without a file of the repository" is .excluded '[]'
+
+workflow_repo
+printf '[%s, %s, %s, %s]\n' "$(zizmor_hit a .github/workflows/ci.yml 0 High)" "$(zizmor_hit b .github/workflows/ci.yml 1 Medium)" \
+  "$(zizmor_hit c tools/build/action.yml 0 Low)" "$(zizmor_hit d tools/build/action.yml 0 Informational)" \
+  >"${TMP}/run/reports/zizmor-head.json"
+ZIZMOR_STATUS=14 tool_scan zizmor
+assert "zizmor's high is high, the rest as it names them" is \
+  '[.head.findings[] | [.rule, .severity, .line]]' '[["a","high",1],["b","medium",2],["c","low",1],["d","low",1]]'
+assert "the key holds the audit, the path and a hash of the flagged line" is \
+  '.head.findings[0].key' "\"a|.github/workflows/ci.yml|$(line_hash 'name: ci')\""
+assert "a status for findings is no error" no_errors
+
+workflow_files
+write .github/zizmor.yml 'rules: {}'
+merged
+printf '[%s]\n' "$(zizmor_hit a .github/workflows/ci.yml 0 High true)" >"${TMP}/run/reports/zizmor-head.json"
+tool_scan zizmor
+assert "a .github/zizmor.yml of the repository is used" test "$(cat "${TMP}/run/seen/zizmor-head.config" 2>/dev/null)" = 'rules: {}'
+assert "for both sides" test "$(cat "${TMP}/run/seen/zizmor-base.config" 2>/dev/null)" = 'rules: {}'
+assert "and named in what is left out" is .excluded '["the .github/zizmor.yml of the repository replaces the shared zizmor settings"]'
+assert "what it ignores is not listed" is .head.findings '[]'
+
+workflow_repo
+ZIZMOR_STATUS=1 tool_scan zizmor
+assert "a file that zizmor could not audit is an error" error "zizmor ended with status 1 on the head"
+
+workflow_repo
+GITHUB_REPOSITORY_OF_TEST='' tool_scan zizmor
+assert "without the owner's name it is an error" error "owner of the repository"
+
+fresh
+merged
+tool_scan zizmor
+assert "without workflow files zizmor is not run" not_called "zizmorcore"
+assert "and 0 is stated" is '.head.examined' '[{"path":"workflow and action files","count":0,"unit":"files"}]'
+
+fresh
+merged
+tool_scan zizmor
+EVENT=schedule tool_scan zizmor
+assert "a scheduled run has no base" is .base null
 
 # --- the action -----------------------------------------------------------
 
