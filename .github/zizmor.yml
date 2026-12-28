@@ -12,3 +12,4 @@ rules:
     # Drop this once actionlint accepts the newer form.
     ignore:
       - ci.yml
+      - security.yml

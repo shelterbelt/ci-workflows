@@ -1186,7 +1186,7 @@ assert "no build script of a package is run" called "--no-build"
 assert "no settings file of the change takes part" called "--no-config"
 assert "no other Python is downloaded" called "--no-python-downloads"
 assert "for the Python version of the caller" called "--python-version 3.11"
-assert "on Linux" called "--python-platform x86_64-unknown-linux-gnu"
+assert "for the glibc of the runner" called "--python-platform x86_64-manylinux_2_39"
 assert "with a cache of this run" called "--cache-dir ${TMP}/run/temp/security-scan."
 assert "uv is version 0.14.0" called "https://github.com/astral-sh/uv/releases/download/0.14.0/uv-x86_64-unknown-linux-gnu.tar.gz"
 assert "no file of the repository changes" test -z "$(in_repo status --porcelain)"
@@ -1567,7 +1567,7 @@ assert "it gets copies under plain names, and .mm as .m" test \
 assert "the install takes only what is listed with a hash" called "--require-hashes"
 assert "and only finished packages, so that no build script runs" called "--only-binary :all:"
 assert "from no cache" called "--no-cache-dir"
-assert "from the list of the action" called "-r ${REPO_ROOT}/security-scan/mobsfscan-requirements.txt"
+assert "from the list of the action" called "-r ${REPO_ROOT}/security-scan/requirements/mobsfscan.txt"
 assert "once for both sides" test "$(grep -c '^pip ' "${TMP}/run/calls")" -eq 1
 assert "Semgrep inside it sends no metrics" called "mobsfscan-env SEMGREP_SEND_METRICS=off"
 assert "no file of the repository changes" test -z "$(in_repo status --porcelain)"
@@ -1653,7 +1653,7 @@ text = open(sys.argv[1]).read().replace("\\\n", " ")
 lines = [x for x in text.splitlines() if x.strip() and not x.lstrip().startswith("#")]
 sys.exit(0 if lines and all("==" in x and "--hash=sha256:" in x for x in lines)
          and any(x.startswith("mobsfscan==1.2.0 ") for x in lines) else 1)' \
-    "${REPO_ROOT}/security-scan/mobsfscan-requirements.txt"
+    "${REPO_ROOT}/security-scan/requirements/mobsfscan.txt"
 }
 
 assert "every package is fixed by version and hash, and mobsfscan is 1.2.0" requirements_are_pinned

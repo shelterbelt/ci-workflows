@@ -11,8 +11,8 @@
 # BEFORE       github.event.before (pushes only)
 # PR_HEAD_SHA  Head commit of the pull request (pull requests only).
 # CODE_RULES   true or false: whether Semgrep reads the code with p/default.
-# EXCLUDE      Files and folders that the code scanners, Semgrep and shellcheck,
-#              leave out, one per line.
+# EXCLUDE      Files and folders that the code scanners, Semgrep, shellcheck and
+#              mobsfscan, leave out, one per line.
 # ONLY         Empty, or maven-packages: resolve the Maven packages and nothing
 #              else, for the job that runs apart from the verdict.
 # PYTHON_VERSION  Python version that requirements files are resolved for.
@@ -280,9 +280,11 @@ fetch_uv() {
 }
 
 # compile SIDE PATH OUTPUT
+# The platform is the glibc level of ubuntu-24.04: without it uv assumes an older
+# one, and a package that ships wheels for newer ones only cannot be resolved.
 compile() {
   (cd "$work/$1" && "$uv" pip compile --no-build --no-config --no-python-downloads \
-    --python-version "$PYTHON_VERSION" --python-platform x86_64-unknown-linux-gnu \
+    --python-version "$PYTHON_VERSION" --python-platform x86_64-manylinux_2_39 \
     --cache-dir "$work/uv-cache" --no-header --no-annotate -o "$3" "./$2")
 }
 
@@ -574,7 +576,7 @@ install_mobsf() {
   mkdir -p "$work/mobsfscan-home" &&
     python3 -I -m venv "$mobsf" &&
     in_mobsf -m pip --isolated install --require-hashes --only-binary :all: --no-cache-dir \
-      --disable-pip-version-check -r "$here/mobsfscan-requirements.txt"
+      --disable-pip-version-check -r "$here/requirements/mobsfscan.txt"
 }
 
 ready_mobsfscan() {

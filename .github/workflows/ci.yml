@@ -125,6 +125,8 @@ jobs:
         uses: ./security-scan
         with:
           code-rules: false
+          # For the list of mobsfscan's packages.
+          python-version: '3.12'
       - name: security-scan ran every scanner without an error
         env:
           RESULTS: ${{ steps.security-scan.outputs.results }}
@@ -142,23 +144,23 @@ jobs:
           EVENT: push
           REF_TYPE: branch
         run: BEFORE="$(git rev-parse HEAD~1)" bash "$GITHUB_WORKSPACE/security-scan/scan.sh"
+      # Not under the name security-maven: that name is for a file that a
+      # verdict reads, and no verdict reads this one.
       - name: Upload the POM files
         id: maven-upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: security-maven
+          name: planted-maven
           path: ${{ steps.maven.outputs.maven-files }}
           if-no-files-found: error
           overwrite: true
           retention-days: 1
       # As the job with the verdict: fetch by the digest of the upload.
       - name: Fetch the POM files
-        id: maven-fetch
         env:
-          NAME: security-maven
-          NEEDS: '{"maven-packages":{"result":"success","outputs":{"security-maven":"${{ steps.maven-upload.outputs.artifact-digest }}"}}}'
+          NEEDS: '{"maven-packages":{"result":"success","outputs":{"planted-maven":"${{ steps.maven-upload.outputs.artifact-digest }}"}}}'
           GH_TOKEN: ${{ github.token }}
-        run: bash security-scan/maven-files.sh
+        run: bash security-report/fetch-artifact.sh planted-maven "$RUNNER_TEMP/planted-home/.m2/repository"
       - name: Each planted finding is found, and only then is the verdict red
         working-directory: ${{ runner.temp }}/planted
         env:
@@ -168,8 +170,7 @@ jobs:
           PYTHON_VERSION: '3.12'
           TFVARS: .github/security-scan-variables.json
           MAVEN_PACKAGES: security-maven
-          MAVEN_FILES_HOME: ${{ steps.maven-fetch.outputs.home }}
-          MAVEN_FILES_ERROR: ${{ steps.maven-fetch.outputs.error }}
+          MAVEN_FILES_HOME: ${{ runner.temp }}/planted-home
         run: |
           # scan: the commit that is checked out, compared with the one before.
           scan() {
@@ -217,10 +218,109 @@ jobs:
       - name: zizmor
         run: docker run --rm -v "$PWD:/repo:ro" -w /repo "$ZIZMOR" --offline .
 
+  # CodeQL reads the code of the change in jobs that judge nothing. No cache is
+  # restored or saved: a change could leave something there for the verdict.
+  codeql:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [javascript-typescript, python, actions]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: none
+          trap-caching: false
+          dependency-caching: false
+        env:
+          CODEQL_OVERLAY_DATABASE_MODE: none
+      - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          category: /language:${{ matrix.language }}
+
+  # The security verdict, as in the other repositories, with one difference: the
+  # actions are named by path, so a change is judged by its own version of them.
+  # The self-test in smoke and the owner's review guard that. This job has no
+  # right to write and restores no cache; nothing may be added to it.
+  security:
+    needs: [codeql]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      checks: read
+      pull-requests: read
+      # Without it GitHub refuses the list of CodeQL's analyses and alerts.
+      security-events: read
+    outputs:
+      security-comment: ${{ steps.report.outputs.comment-digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # Never fails for what it finds: the report judges it, so that the accept
+      # list applies. No settings file of the repository is read.
+      - id: review
+        if: github.event_name == 'pull_request'
+        uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+        with:
+          warn-only: true
+          fail-on-severity: low
+          fail-on-scopes: runtime, development, unknown
+          license-check: false
+      - id: scan
+        if: ${{ !cancelled() }}
+        uses: ./security-scan
+        with:
+          # Public repository: CodeQL reads the code.
+          code-rules: false
+          # For the list of mobsfscan's packages.
+          python-version: '3.12'
+          dependency-review: ${{ steps.review.outputs.vulnerable-changes }}
+          dependency-review-expected: true
+      - id: report
+        if: ${{ !cancelled() }}
+        uses: ./security-report
+        with:
+          results: ${{ steps.scan.outputs.results }}
+          needs: ${{ toJSON(needs) }}
+          codeql-languages: javascript-typescript python actions
+
+  # Writes the report as the pull request comment. Unlike in the other
+  # repositories the comment script comes from a checkout of the change, so a
+  # change to it runs with the right to write comments. That is accepted: only
+  # the owner can push here, and the token of a fork can only read.
+  security-comment:
+    needs: [security]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./security-comment
+        with:
+          needs: ${{ toJSON(needs) }}
+
   # This job does not use ./gate on purpose: a change that made the gate always
   # pass would then approve itself. No job in this workflow may be skipped.
   ci-ok:
-    needs: [unit, smoke, lint]
+    needs: [unit, smoke, lint, codeql, security, security-comment]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
