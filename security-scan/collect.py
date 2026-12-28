@@ -9,11 +9,13 @@ should have examined and did not.
     python3 -I collect.py semgrep --head-dir DIR --head-report FILE
                           [--base-dir DIR --base-report FILE] [--exclude LINES]
                           [--secret-rules N] [--errors FILE] --out FILE
-    python3 -I collect.py rules|shellcheck|zizmor --head-dir DIR --head-targets FILE
+    python3 -I collect.py rules|shellcheck|zizmor|mobsfscan --head-dir DIR --head-targets FILE
                           [--head-report FILE] [--base-dir DIR --base-report FILE | --base-empty]
                           [--exclude LINES] [--errors FILE] --out FILE
     python3 -I collect.py exclusions --repo DIR --exclude LINES --ignore-file FILE
-    python3 -I collect.py targets compose|shellcheck|zizmor --repo DIR [--exclude LINES] --out FILE
+    python3 -I collect.py targets compose|shellcheck|zizmor|mobsfscan --repo DIR [--exclude LINES]
+                          --out FILE
+    python3 -I collect.py mobsf-copy --repo DIR --targets FILE --out DIR --map FILE
     python3 -I collect.py disarm shellcheck|zizmor --dir DIR --targets FILE
     python3 -I collect.py zizmor-config --repo DIR --owner NAME --out FILE
     python3 -I collect.py inputs python|maven --repo DIR [--errors FILE] --out FILE
@@ -707,6 +709,10 @@ def is_shell_script(root, path):
         return bool(SHELL_LINE.match(handle.readline(200)))
 
 
+# Objective-C and Swift, for mobsfscan.
+APPLE_CODE = extensions("m mm swift")
+
+
 def targets(args):
     exclude = prefixes(args.exclude)
     files = regular_files(args.repo)
@@ -717,6 +723,8 @@ def targets(args):
     elif args.kind == "shellcheck":
         wanted = [p for p in files
                   if not excluded(p, exclude) and is_shell_script(args.repo, p)]
+    elif args.kind == "mobsfscan":
+        wanted = [p for p in files if not excluded(p, exclude) and extension(p) in APPLE_CODE]
     else:
         wanted = [p for p in files if WORKFLOW.search(p)]
     with open(args.out, "wb") as handle:
@@ -811,6 +819,112 @@ def read_zizmor(report_path, root):
     return None, found, []
 
 
+# --- mobsfscan ------------------------------------------------------------
+#
+# It passes over a file whose path merely contains a word such as "spec", does
+# not know ".mm", and honors comments that switch a rule off. It is therefore
+# given copies with plain names and without the power of those comments.
+
+# Semgrep inside it passes over a larger file without a word.
+MOBSF_MAX_BYTES = 1000000
+MOBSF_DISARM = ((re.compile(rb"mobsf-ignore:"), rb"mobsf-ignore-off:"),
+                (re.compile(rb"(?i)(?<![A-Za-z0-9_])no(sem(grep)?)(?![A-Za-z0-9_])"), rb"no-\1"))
+# The words of a Swift macro that Semgrep cannot parse. It reads the code that
+# follows them, so only these words are unread.
+MACRO_HEADER = re.compile(r"(@available\([^()]*\)\s*)*#(Preview|Playground)(\([^\n{}]*\))?\s*\Z")
+PARSE_ERRORS = ("Syntax error", "PartialParsing")
+
+
+def mobsf_copy(args):
+    """Writes the copies and, as --map, which copy is which file. A file that is
+    too large gets no copy, so it is reported as not examined."""
+    names = {}
+    os.makedirs(args.out, exist_ok=True)
+    for path in read_targets(args.targets):
+        full = os.path.join(args.repo, path)
+        if os.path.getsize(full) > MOBSF_MAX_BYTES:
+            continue
+        with open(full, "rb") as handle:
+            data = handle.read()
+        for marker, replacement in MOBSF_DISARM:
+            data = marker.sub(replacement, data)
+        name = f"{len(names) + 1:06d}" + (".swift" if extension(path) == ".swift" else ".m")
+        with open(os.path.join(args.out, name), "wb") as handle:
+            handle.write(data)
+        names[name] = path
+    with open(args.map, "w", encoding="utf-8") as handle:
+        json.dump(names, handle)
+
+
+def span_text(root, path, span):
+    """The text that a part of a report names, or None."""
+    first, last = span["start"], span["end"]
+    lines = []
+    for number in range(first["line"], last["line"] + 1):
+        line = line_of(root, path, number)
+        if line is None:
+            return None
+        text = line.decode("utf-8", "replace").rstrip("\r\n")
+        if number == last["line"]:
+            text = text[:last["col"] - 1]
+        if number == first["line"]:
+            text = text[first["col"] - 1:]
+        lines.append(text)
+    return "\n".join(lines)
+
+
+def only_macro_words(root, path, error):
+    kind = error.get("type")
+    kind = str(kind[0] if isinstance(kind, list) and kind else kind)
+    spans = error.get("spans") or []
+    if kind not in PARSE_ERRORS or error.get("level") != "warn" or not spans:
+        return False
+    texts = [span_text(root, path, span) for span in spans]
+    return all(text is not None and MACRO_HEADER.match(text.strip()) for text in texts)
+
+
+def read_mobsfscan(report_path, root):
+    """Returns (files that were passed to it, findings by key, parts that were
+    not read, notes about what is left out)."""
+    with open(report_path, encoding="utf-8") as handle:
+        report = json.load(handle)
+    with open(report_path + ".map", encoding="utf-8") as handle:
+        names = json.load(handle)
+    found = {}
+    for rule, item in report["results"].items():
+        if "hardcoded_secret" in rule:
+            continue  # secrets are GitGuardian's task
+        about = item["metadata"]
+        severity = SEMGREP_SEVERITIES.get(about["severity"], about["severity"])
+        title = about.get("description", "")
+        places = item.get("files") or []
+        if not places:
+            # Something the app lacks: no file to name.
+            add_finding(found, finding(rule, [], "", "", severity, title, 0, key_part(rule) + "|"))
+        for place in places:
+            path = names[posixpath.basename(place["file_path"])]
+            number = place["match_lines"][0]
+            add_finding(found, finding(rule, [], path, "", severity, title, number,
+                                       code_key(rule, root, path, number)))
+
+    unread, macros = set(), 0
+    for error in report["errors"]:
+        if error.get("level") == "info":
+            continue
+        path = names.get(posixpath.basename(str(error.get("path") or "")), "")
+        if path and only_macro_words(root, path, error):
+            macros += len(error["spans"])
+            continue
+        kind = error.get("type") or error.get("message") or "error"
+        kind = str(kind[0] if isinstance(kind, list) and kind else kind)
+        unread.add((path, shown(kind)))
+    notes = []
+    if macros:
+        notes.append(f"the first words of {macros} #Preview or #Playground macro"
+                     f"{'' if macros == 1 else 's'}, which cannot be parsed; the code in them is read")
+    return set(names.values()), found, sorted(unread), notes
+
+
 def rules_counts(paths):
     return [("Compose files", [p for p in paths if is_compose(p)]),
             ("Terraform files", [p for p in paths if p.endswith(".tf")])]
@@ -825,6 +939,8 @@ NAMED = {
                    lambda paths: [("shell scripts", paths)]),
     "zizmor": ("zizmor", read_zizmor, "workflows, actions and Dependabot settings",
                lambda paths: [("workflow and action files", paths)]),
+    "mobsfscan": ("mobsfscan", read_mobsfscan, "Objective-C and Swift patterns",
+                  lambda paths: [("Objective-C and Swift files", paths)]),
 }
 
 
@@ -839,10 +955,11 @@ def named(args):
     except (OSError, subprocess.CalledProcessError):
         errors.append("the tracked files of the head could not be listed")
 
-    scanned, found, unread, read_it = None, {}, [], expected == []
+    scanned, found, unread, more, read_it = None, {}, [], [], expected == []
     if expected:
         try:
-            scanned, found, unread = read(args.head_report, args.head_dir)
+            # A reader may add what it leaves out on purpose.
+            scanned, found, unread, *more = read(args.head_report, args.head_dir)
             read_it = True
         except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError):
             errors.append("there is no readable report of the head")
@@ -863,12 +980,13 @@ def named(args):
         base = {"examined": [], "findings": []}
     elif args.base_report:
         try:
-            _, found, _ = read(args.base_report, args.base_dir)
+            found = read(args.base_report, args.base_dir)[1]
             base = {"examined": [], "findings": sorted_findings(found)}
         except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError):
             errors.append("there is no readable report of the base")
 
-    notes = left_out(files, exclude) if scanner == "shellcheck" else []
+    notes = left_out(files, exclude) if scanner in ("shellcheck", "mobsfscan") else []
+    notes += more[0] if more else []
     if scanner == "zizmor" and ZIZMOR_SETTINGS in files:
         notes = [f"the {ZIZMOR_SETTINGS} of the repository replaces the shared zizmor settings"]
     write_result(args, scanner, covers, notes, head, base, errors)
@@ -1000,10 +1118,16 @@ def main(argv):
         added.add_argument("--out", required=True)
 
     added = tool("targets", targets)
-    added.add_argument("kind", choices=("compose", "shellcheck", "zizmor"))
+    added.add_argument("kind", choices=("compose", "shellcheck", "zizmor", "mobsfscan"))
     added.add_argument("--repo", required=True)
     added.add_argument("--exclude", default="")
     added.add_argument("--out", required=True)
+
+    added = tool("mobsf-copy", mobsf_copy)
+    added.add_argument("--repo", required=True)
+    added.add_argument("--targets", required=True)
+    added.add_argument("--out", required=True)
+    added.add_argument("--map", required=True)
 
     added = tool("disarm", disarm)
     added.add_argument("kind", choices=sorted(DISARM))

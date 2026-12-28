@@ -1516,7 +1516,7 @@ commit pods
 merged
 EXCLUDE=Pods/ mobsf_scan
 assert "files that are all excluded do not get it installed" not_installed
-assert "and the exclusion is listed" is '.excluded' '["Pods/ (1 file)"]'
+assert "and the exclusion is listed" is '.excluded' '["Pods (1 file)"]'
 
 # Three files: one of each severity, and one of each kind of source file.
 apple_repo() {
@@ -1573,13 +1573,7 @@ assert "a finding on a moved line is the same in head and base, a new one is not
   '["ios_warn"]'
 
 fresh
-merged
-in_repo checkout -q -b change
-write App/a.swift 'ERRORPATTERN'
-commit more
-head_of_pr="$(in_repo rev-parse HEAD)"
-in_repo checkout -q main
-in_repo merge -q --no-ff change -m merge
+changed_repo App/a.swift 'ERRORPATTERN'
 mobsf_scan
 assert "without such files in the base, its findings are empty, not unknown" is '.base.findings' '[]'
 

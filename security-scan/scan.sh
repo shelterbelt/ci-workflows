@@ -27,7 +27,9 @@
 # docker, RUNNER_TEMP, GITHUB_OUTPUT and a Linux x86_64 runner. It scans
 # temporary copies of the two commits, never the folder it is called in. A
 # scanner in a container reads its copy only, has no network and gets no variable
-# of the job. With ONLY=maven-packages it needs mvn and no docker.
+# of the job. With ONLY=maven-packages it needs mvn and no docker. For
+# Objective-C or Swift files it installs mobsfscan from the list beside it, into
+# an environment of its own.
 #
 # The result folder is written to the output "results". It is not uploaded:
 # security-report reads it in the same job, so that no other job of the run can
@@ -522,8 +524,8 @@ fi
 
 # --- files given to a scanner by name -------------------------------------
 #
-# Compose files and Terraform port blocks, shell scripts and workflows. These run
-# in every repository.
+# Compose files and Terraform port blocks, shell scripts, workflows, and
+# Objective-C and Swift files. These run in every repository that has them.
 
 # ready_KIND: what has to be there before the scanner runs.
 ready_compose() {
@@ -541,6 +543,28 @@ ready_zizmor() {
     python3 -I "$here/collect.py" zizmor-config --repo "$work/head" \
       --owner "${GITHUB_REPOSITORY%%/*}" --out "$work/zizmor-config/zizmor.yml" ||
     { note "the owner of the repository is not known, so zizmor has no settings"; return 1; }
+}
+
+# mobsfscan needs a Semgrep package of its own, so it has an environment of its
+# own, with every package fixed by version and hash. It gets an empty environment
+# and no other programs: the copies that it reads come from the change.
+mobsf="$work/mobsfscan-env"
+
+in_mobsf() {
+  env -i PATH="$mobsf/bin:/usr/bin:/bin" HOME="$work/mobsfscan-home" \
+    SEMGREP_SEND_METRICS=off SEMGREP_ENABLE_VERSION_CHECK=0 "$mobsf/bin/python" -I "$@"
+}
+
+install_mobsf() {
+  mkdir -p "$work/mobsfscan-home" &&
+    python3 -I -m venv "$mobsf" &&
+    in_mobsf -m pip --isolated install --require-hashes --only-binary :all: --no-cache-dir \
+      --disable-pip-version-check -r "$here/mobsfscan-requirements.txt"
+}
+
+ready_mobsfscan() {
+  [ -x "$mobsf/bin/mobsfscan" ] && return 0
+  quietly install_mobsf || { note "mobsfscan could not be installed"; return 1; }
 }
 
 # run_KIND SIDE: reads the files in "targets" and writes the report to a file.
@@ -572,11 +596,27 @@ run_zizmor() {
     "$ZIZMOR" --offline --strict-collection --config /cfg/zizmor.yml --format json -- "${targets[@]}" >"$work/zizmor-$1.json"
 }
 
-# succeeded KIND STATUS: whether the scanner did its work. shellcheck and zizmor
-# also end with a status for what they found.
+run_mobsfscan() {
+  local copy="$work/mobsf/$1" report="$work/mobsfscan-$1.json" file
+  local files=()
+  python3 -I "$here/collect.py" mobsf-copy --repo "$work/$1" --targets "$work/targets-mobsfscan-$1" \
+    --out "$copy" --map "$report.map" || return 125
+  for file in "$copy"/*; do
+    [ ! -f "$file" ] || files+=("./${file##*/}")
+  done
+  # Every file may be too large: then there is nothing to give it.
+  if [ "${#files[@]}" -eq 0 ]; then
+    echo '{"results": {}, "errors": []}' >"$report"
+    return
+  fi
+  (cd "$copy" && in_mobsf "$mobsf/bin/mobsfscan" --json -o "$report" "${files[@]}")
+}
+
+# succeeded KIND STATUS: whether the scanner did its work. shellcheck, zizmor and
+# mobsfscan also end with a status for what they found.
 succeeded() {
   case "$1/$2" in
-    */0 | shellcheck/1 | zizmor/1[0-4]) return 0 ;;
+    */0 | shellcheck/1 | zizmor/1[0-4] | mobsfscan/1) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -623,5 +663,6 @@ scan_named() {
 scan_named compose rules
 scan_named shellcheck shellcheck
 scan_named zizmor zizmor
+scan_named mobsfscan mobsfscan
 
 echo "results=$work/results" >>"${GITHUB_OUTPUT:?}"
