@@ -870,6 +870,7 @@ assert "workflows, actions and the Dependabot settings are read" called "-- ./.g
 assert "their number is stated" is '.head.examined' '[{"path":"workflow and action files","count":3,"unit":"files"}]'
 assert "with zizmor fixed by digest" called "ghcr.io/zizmorcore/zizmor@sha256:ecd3ffe6158de1322e05a044ed43749bee12b1dccb7e1a7859bc6ac4b2a1c516"
 assert "offline" called "--offline"
+assert "a file it cannot read ends the run instead of being passed over" called "--strict-collection"
 assert "without a network, on a copy it cannot write" test "$(grep -c -e '--network none.*/head:/src:ro.*zizmorcore' "${TMP}/run/calls")" -eq 1
 assert "the owner's shared actions may be named by a tag" grep -q -F '"example-owner/ci-workflows/*": ref-pin' "${TMP}/run/seen/zizmor-head.config"
 assert "every other action needs a commit" grep -q -F '"*": hash-pin' "${TMP}/run/seen/zizmor-head.config"

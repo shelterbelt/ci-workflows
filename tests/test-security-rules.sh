@@ -274,4 +274,13 @@ assert "as written, zizmor is silenced" test -z "$(audits)"
 python3 -I "${REPO_ROOT}/security-scan/collect.py" disarm zizmor --dir "${OFF}" --targets "${TMP}/flow-targets"
 assert "disarmed, it reports what was switched off" test "$(audits)" = "unpinned-uses"
 
+# zizmor only warns about a file it cannot read and audits the rest, which the
+# statuses for findings would hide. scan.sh therefore asks it to fail.
+section "a file that zizmor cannot read"
+printf 'name: broken\non: push\njobs: [\n' >"${OFF}/.github/workflows/broken.yml"
+docker run --rm --network none -v "${OFF}:/src:ro" -w /src "${ZIZMOR}" --offline --strict-collection \
+  --format json -- ./.github/workflows/w.yml ./.github/workflows/broken.yml >/dev/null 2>&1
+status=$?
+assert "it ends with status 1, which scan.sh counts as an error" test "${status}" -eq 1
+
 finish

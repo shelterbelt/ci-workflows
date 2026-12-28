@@ -400,12 +400,14 @@ run_shellcheck() {
     shellcheck --norc -f json1 -- "${targets[@]}" >"$work/shellcheck-$1.json"
 }
 
+# Without --strict-collection zizmor only warns about a file it cannot read, and
+# the status for the findings in the other files hides that.
 run_zizmor() {
   copy_side "$1" flows &&
     python3 -I "$here/collect.py" disarm zizmor --dir "$work/flows/$1" \
       --targets "$work/targets-zizmor-$1" || return 125
   docker run --rm --network none -v "$work/flows/$1:/src:ro" -v "$work/zizmor-config:/cfg:ro" -w /src \
-    "$ZIZMOR" --offline --config /cfg/zizmor.yml --format json -- "${targets[@]}" >"$work/zizmor-$1.json"
+    "$ZIZMOR" --offline --strict-collection --config /cfg/zizmor.yml --format json -- "${targets[@]}" >"$work/zizmor-$1.json"
 }
 
 # succeeded KIND STATUS: whether the scanner did its work. shellcheck and zizmor
