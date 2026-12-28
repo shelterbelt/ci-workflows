@@ -7,13 +7,22 @@ should have examined and did not.
     python3 -I collect.py semgrep --head-dir DIR --head-report FILE
                           [--base-dir DIR --base-report FILE] [--exclude LINES]
                           [--secret-rules N] [--errors FILE] --out FILE
+    python3 -I collect.py rules|shellcheck|zizmor --head-dir DIR --head-targets FILE
+                          [--head-report FILE] [--base-dir DIR --base-report FILE | --base-empty]
+                          [--exclude LINES] [--errors FILE] --out FILE
     python3 -I collect.py exclusions --repo DIR --exclude LINES --ignore-file FILE
+    python3 -I collect.py targets compose|shellcheck|zizmor --repo DIR [--exclude LINES] --out FILE
+    python3 -I collect.py disarm shellcheck|zizmor --dir DIR --targets FILE
+    python3 -I collect.py zizmor-config --repo DIR --owner NAME --out FILE
 
 A report that was asked for and cannot be read is an error in the result, and a
 base that cannot be read is null, never empty.
 
 "exclusions" checks what the caller excludes, writes the ignore file that
-Semgrep gets, and warns about an exclusion that matches nothing.
+Semgrep gets, and warns about an exclusion that matches nothing. "targets" lists
+the tracked files that a scanner is given, "disarm" takes from comments of the
+copy the power to switch a check off, and "zizmor-config" writes the settings
+that zizmor gets.
 """
 
 import argparse
@@ -240,8 +249,6 @@ def unexamined(root, files, packages, configs):
         elif DOCKERFILE.match(name) and not name.lower().endswith(NOT_DOCKERFILE):
             if kind != "dockerfile":
                 errors.append(f"{path} is tracked and was not examined")
-        elif COMPOSE.match(name) and not path.startswith(".github/workflows/"):
-            errors.append(f"{path} is tracked and was not examined (no scanner for Compose yet)")
 
     targets = [t for t, (kind, _) in configs.items() if kind == "terraform"]
     covered = {(posixpath.dirname(t) if t.endswith(".tf") else t) or "." for t in targets}
@@ -371,7 +378,12 @@ SEMGREP_SEVERITIES = {"ERROR": "HIGH", "WARNING": "MEDIUM", "INFO": "LOW"}
 RULE_FOLDERS = ("rules.", "own.")
 
 
-def read_semgrep(report_path, root):
+def line_key(root):
+    """The key of a finding about code: see code_key."""
+    return lambda rule, path, number: code_key(rule, root, path, number)
+
+
+def read_semgrep(report_path, key):
     """Returns (scanned paths, findings by key, parts that were not read).
     Raises when the file is not a report of Semgrep."""
     with open(report_path, encoding="utf-8") as handle:
@@ -391,7 +403,7 @@ def read_semgrep(report_path, root):
         severity = item["extra"]["severity"]
         add_finding(found, finding(
             rule, [], path, "", SEMGREP_SEVERITIES.get(severity, severity),
-            item["extra"].get("message", ""), number, code_key(rule, root, path, number)))
+            item["extra"].get("message", ""), number, key(rule, path, number)))
 
     unread = set()
     for error in report["errors"]:
@@ -471,7 +483,7 @@ def semgrep(args):
 
     head = None
     try:
-        scanned, found, unread = read_semgrep(args.head_report, args.head_dir)
+        scanned, found, unread = read_semgrep(args.head_report, line_key(args.head_dir))
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         errors.append("there is no readable report of the head")
         # Not "nothing to examine": nothing is known.
@@ -489,7 +501,7 @@ def semgrep(args):
         # What the base does not give makes findings of the head new, never old,
         # so a part of it that could not be read is not held against the change.
         try:
-            _, found, _ = read_semgrep(args.base_report, args.base_dir)
+            _, found, _ = read_semgrep(args.base_report, line_key(args.base_dir))
             base = {"examined": [], "findings": sorted_findings(found)}
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             errors.append("there is no readable report of the base")
@@ -499,6 +511,196 @@ def semgrep(args):
         covers += (f", p/default without its {args.secret_rules} secret rules; "
                    "not Objective-C, Lua or zsh")
     write_result(args, "semgrep", covers, left_out(files, exclude), head, base, errors)
+
+
+# --- files given to a scanner by name -------------------------------------
+#
+# The settings and scripts that a scanner is given are listed here, so that what
+# was not read can be told from what was not there.
+
+# The first line of a shell script, as the action shellcheck reads it.
+SHELL_LINE = re.compile(rb"^#![ \t]*(/[^ \t]*/)?(env[ \t]+)?(ba)?sh([ \t\r\n]|$)")
+WORKFLOW = re.compile(r"^\.github/(workflows/[^/]+|dependabot)\.ya?ml$|(^|/)action\.ya?ml$")
+ZIZMOR_SETTINGS = ".github/zizmor.yml"
+
+
+def is_compose(path):
+    # A workflow that is about Compose is not a Compose file.
+    return bool(COMPOSE.match(posixpath.basename(path))) and not path.startswith(".github/workflows/")
+
+
+def is_shell_script(root, path):
+    if path.endswith(".sh"):
+        return True
+    with open(os.path.join(root, path), "rb") as handle:
+        return bool(SHELL_LINE.match(handle.readline(200)))
+
+
+def targets(args):
+    exclude = prefixes(args.exclude)
+    files = regular_files(args.repo)
+    if args.kind == "compose":
+        # Port blocks of Terraform are read by the same rules. An exclusion is
+        # for code, so it does not reach settings.
+        wanted = [p for p in files if is_compose(p) or p.endswith(".tf")]
+    elif args.kind == "shellcheck":
+        wanted = [p for p in files
+                  if not excluded(p, exclude) and is_shell_script(args.repo, p)]
+    else:
+        wanted = [p for p in files if WORKFLOW.search(p)]
+    with open(args.out, "wb") as handle:
+        for path in wanted:
+            # "./" keeps a file name from being read as an option.
+            handle.write(("./" + path).encode("utf-8", "surrogateescape") + b"\0")
+
+
+def read_targets(path):
+    with open(path, "rb") as handle:
+        return [relative(part.decode("utf-8", "replace"))
+                for part in handle.read().split(b"\0") if part]
+
+
+# A comment that switches a check off, and what it is turned into.
+DISARM = {
+    "shellcheck": (re.compile(rb"(#[ \t]*)shellcheck(?=[ \t][^\n]*\bdisable=)"), rb"\1shell-check"),
+    "zizmor": (re.compile(rb"zizmor:(?=[ \t]*ignore)"), rb"zizmor-off:"),
+}
+
+
+def disarm(args):
+    marker, replacement = DISARM[args.kind]
+    with open(args.targets, "rb") as handle:
+        names = [part for part in handle.read().split(b"\0") if part]
+    for name in names:
+        path = os.path.join(os.fsencode(args.dir), name)
+        with open(path, "rb") as handle:
+            data = handle.read()
+        changed = marker.sub(replacement, data)
+        if changed != data:
+            os.chmod(path, os.stat(path).st_mode | 0o200)
+            with open(path, "wb") as handle:
+                handle.write(changed)
+
+
+def zizmor_config(args):
+    """The repository's own settings when it has some, else: actions are pinned
+    by commit, except the owner's shared ones, which may be named by a tag."""
+    if ZIZMOR_SETTINGS in regular_files(args.repo):
+        with open(os.path.join(args.repo, ZIZMOR_SETTINGS), "rb") as handle:
+            data = handle.read()
+    elif re.match(r"^[A-Za-z0-9][A-Za-z0-9-]*$", args.owner):
+        data = ("rules:\n  unpinned-uses:\n    config:\n      policies:\n"
+                f'        "{args.owner}/ci-workflows/*": ref-pin\n'
+                '        "*": hash-pin\n').encode()
+    else:
+        sys.exit(2)
+    with open(args.out, "wb") as handle:
+        handle.write(data)
+
+
+def read_rules(report_path, root):
+    """The own rules: a finding is its file and its rule, counted."""
+    return read_semgrep(report_path, lambda rule, path, number:
+                        "|".join((key_part(path), key_part(rule))))
+
+
+SHELL_SEVERITIES = {"error": "HIGH", "warning": "MEDIUM", "info": "LOW", "style": "LOW"}
+
+
+def read_shellcheck(report_path, root):
+    with open(report_path, encoding="utf-8", errors="replace") as handle:
+        report = json.load(handle)
+    found = {}
+    for item in report["comments"]:
+        rule, path, number = f"SC{item['code']}", relative(item["file"]), item["line"]
+        add_finding(found, finding(
+            rule, [], path, "", SHELL_SEVERITIES.get(item["level"], item["level"]),
+            item.get("message", ""), number, code_key(rule, root, path, number)))
+    return None, found, []
+
+
+ZIZMOR_SEVERITIES = {"High": "HIGH", "Medium": "MEDIUM", "Low": "LOW", "Informational": "LOW"}
+
+
+def read_zizmor(report_path, root):
+    with open(report_path, encoding="utf-8") as handle:
+        report = json.load(handle)
+    found = {}
+    for item in report:
+        if item.get("ignored"):
+            continue  # by the settings of the repository, which are named
+        place = [part for part in item["locations"] if part["symbolic"]["kind"] == "Primary"][0]
+        path = relative(place["symbolic"]["key"]["Local"]["verbatim_path"])
+        number = place["concrete"]["location"]["start_point"]["row"] + 1
+        rule = item["ident"]
+        severity = item["determinations"]["severity"]
+        add_finding(found, finding(
+            rule, [], path, "", ZIZMOR_SEVERITIES.get(severity, severity),
+            item.get("desc", ""), number, code_key(rule, root, path, number)))
+    return None, found, []
+
+
+def rules_counts(paths):
+    return [("Compose files", [p for p in paths if is_compose(p)]),
+            ("Terraform files", [p for p in paths if p.endswith(".tf")])]
+
+
+# Per scanner: how its report is read, what the report says it covers, and the
+# lines that state what was examined.
+NAMED = {
+    "rules": ("compose", read_rules, "Compose files, Compose templates and port blocks of Terraform",
+              rules_counts),
+    "shellcheck": ("shellcheck", read_shellcheck, "shell scripts",
+                   lambda paths: [("shell scripts", paths)]),
+    "zizmor": ("zizmor", read_zizmor, "workflows, actions and Dependabot settings",
+               lambda paths: [("workflow and action files", paths)]),
+}
+
+
+def named(args):
+    scanner, read, covers, counts = NAMED[args.tool]
+    errors = read_errors(args.errors)
+    exclude = prefixes(args.exclude)
+    files, expected = [], None
+    try:
+        expected = read_targets(args.head_targets)
+        files = regular_files(args.head_dir)
+    except (OSError, subprocess.CalledProcessError):
+        errors.append("the tracked files of the head could not be listed")
+
+    scanned, found, unread, read_it = None, {}, [], expected == []
+    if expected:
+        try:
+            scanned, found, unread = read(args.head_report, args.head_dir)
+            read_it = True
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError):
+            errors.append("there is no readable report of the head")
+    if read_it:
+        missed = [p for p in expected if scanned is not None and p not in scanned]
+        if missed:
+            errors.append("did not examine " + named_files(missed, "file"))
+        errors += unread_errors(unread)
+        examined = [one_line_each(name, len([p for p in paths if p not in missed]))[0]
+                    for name, paths in counts(expected)]
+    else:
+        # Not "nothing to examine": nothing is known.
+        examined = [one_line_each(f"{name} (the scan failed)", 0)[0] for name, _ in counts([])]
+    head = {"examined": examined, "findings": sorted_findings(found)}
+
+    base = None
+    if args.base_empty:
+        base = {"examined": [], "findings": []}
+    elif args.base_report:
+        try:
+            _, found, _ = read(args.base_report, args.base_dir)
+            base = {"examined": [], "findings": sorted_findings(found)}
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError):
+            errors.append("there is no readable report of the base")
+
+    notes = left_out(files, exclude) if scanner == "shellcheck" else []
+    if scanner == "zizmor" and ZIZMOR_SETTINGS in files:
+        notes = [f"the {ZIZMOR_SETTINGS} of the repository replaces the shared zizmor settings"]
+    write_result(args, scanner, covers, notes, head, base, errors)
 
 
 # --- the result file ------------------------------------------------------
@@ -578,6 +780,34 @@ def main(argv):
     tools.choices["semgrep"].add_argument("--base-dir")
     tools.choices["semgrep"].add_argument("--exclude", default="")
     tools.choices["semgrep"].add_argument("--secret-rules", type=int)
+
+    for name in NAMED:
+        added = tool(name, named)
+        added.add_argument("--head-dir", required=True)
+        added.add_argument("--head-targets", required=True)
+        added.add_argument("--head-report")
+        added.add_argument("--base-dir")
+        added.add_argument("--base-report")
+        added.add_argument("--base-empty", action="store_true")
+        added.add_argument("--exclude", default="")
+        added.add_argument("--errors")
+        added.add_argument("--out", required=True)
+
+    added = tool("targets", targets)
+    added.add_argument("kind", choices=("compose", "shellcheck", "zizmor"))
+    added.add_argument("--repo", required=True)
+    added.add_argument("--exclude", default="")
+    added.add_argument("--out", required=True)
+
+    added = tool("disarm", disarm)
+    added.add_argument("kind", choices=sorted(DISARM))
+    added.add_argument("--dir", required=True)
+    added.add_argument("--targets", required=True)
+
+    added = tool("zizmor-config", zizmor_config)
+    added.add_argument("--repo", required=True)
+    added.add_argument("--owner", default="")
+    added.add_argument("--out", required=True)
 
     added = tool("exclusions", exclusions)
     added.add_argument("--repo", required=True)

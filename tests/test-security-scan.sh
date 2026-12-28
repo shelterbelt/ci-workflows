@@ -710,6 +710,8 @@ compose_repo() {
   write .github/workflows/compose.yml 'name: not a Compose file'
   write infra/main.tf 'locals {}'
   write .semgrepignore '*'
+  # The files are there before the change too, so that the base has them.
+  commit files
   merged
   report head ".Results += [$(config infra terraform)]"
   report base ".Results += [$(config infra terraform)]"
@@ -749,17 +751,24 @@ tool_scan compose
 assert "a Compose file that could not be parsed is an error" error "could not read all of compose.yaml (Syntax error)"
 
 compose_repo
-COMPOSE_FAILS_ON=head tool_scan compose
+COMPOSE_FAILS_ON='head' tool_scan compose
 assert "a status that is not 0 is an error" error "the rules ended with status 2 on the head"
 
 compose_repo
-COMPOSE_FAILS_ON=base tool_scan compose
+COMPOSE_FAILS_ON='base' tool_scan compose
 assert "also on the base" error "the rules ended with status 2 on the base"
 assert "and the base is null" is .base null
 
 compose_repo
 PULL_FAILS=1 tool_scan compose
 assert "an image that cannot be pulled is an error" error "image of Semgrep could not be pulled"
+
+fresh
+write compose.yaml 'services: {}'
+merged
+tool_scan compose
+assert "a file that is new with the change has an empty base" is '[.head.examined[0].count, .base.findings, .errors]' '[1,[],[]]'
+assert "and the rules are run on the head alone" test "$(grep -c '/own/config-rules.yml:ro' "${TMP}/run/calls")" -eq 1
 
 fresh
 merged
@@ -786,6 +795,7 @@ shell_repo() {
   write run.zsh $'#!/bin/zsh\necho'
   write notes.py $'#!/usr/bin/env python3\nprint()'
   ln -s a.sh "${REPO}/link.sh"
+  commit files
   merged
 }
 
@@ -850,6 +860,7 @@ workflow_files() {
 }
 workflow_repo() {
   workflow_files
+  commit files
   merged
 }
 
@@ -878,6 +889,7 @@ assert "a status for findings is no error" no_errors
 
 workflow_files
 write .github/zizmor.yml 'rules: {}'
+commit files
 merged
 printf '[%s]\n' "$(zizmor_hit a .github/workflows/ci.yml 0 High true)" >"${TMP}/run/reports/zizmor-head.json"
 tool_scan zizmor

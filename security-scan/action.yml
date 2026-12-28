@@ -1,12 +1,12 @@
 name: security-scan
-description: Scans the change and what it is compared with for vulnerable dependencies, unsafe settings and unsafe code, and leaves the findings on this runner for security-report
+description: Scans the change and what it is compared with for vulnerable dependencies, unsafe settings, faults in shell scripts and workflows and, when asked, unsafe code, and leaves the findings on this runner for security-report
 
 inputs:
   code-rules:
     description: true reads the code with the Semgrep rules p/default, for a private repository; false for a public one, which has CodeQL
     required: true
   exclude:
-    description: Files and folders of the repository that the code scanners leave out, one per line. The report names each one and its number of files
+    description: Files and folders of the repository that the code scanners, Semgrep and shellcheck, leave out, one per line. Settings are read everywhere. The report names each one and its number of files
     default: ''
 
 outputs:

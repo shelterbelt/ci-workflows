@@ -1,15 +1,18 @@
 #!/usr/bin/env bash
 # Scans the commit in the current folder, and the commit it is compared with, for
-# vulnerable dependencies and unsafe Dockerfile and Terraform settings (Trivy)
-# and, when asked, for unsafe code (Semgrep), and writes one result file per
-# scanner for security-report.
+# vulnerable dependencies and unsafe Dockerfile and Terraform settings (Trivy),
+# unsafe Compose settings and open port blocks (own rules), faults in shell
+# scripts (shellcheck) and in workflows (zizmor) and, when asked, unsafe code
+# (Semgrep). It writes one result file per scanner for security-report.
 #
 # EVENT        github.event_name
 # REF_TYPE     github.ref_type
 # BEFORE       github.event.before (pushes only)
 # PR_HEAD_SHA  Head commit of the pull request (pull requests only).
 # CODE_RULES   true or false: whether Semgrep reads the code with p/default.
-# EXCLUDE      Files and folders that the code scanners leave out, one per line.
+# EXCLUDE      Files and folders that the code scanners, Semgrep and shellcheck,
+#              leave out, one per line.
+# GITHUB_REPOSITORY  owner/name: the owner's shared actions may be named by a tag.
 # RETRY_WAIT_SECONDS  Wait between two tries of a download. Default 10.
 #
 # Needs a checkout with full history (fetch-depth: 0), git, curl, python3,
@@ -33,6 +36,9 @@ SEMGREP='semgrep/semgrep@sha256:7addb2e70ff1a67e571b3b5ace219c6148b3cb0ba533008a
 # Fetched in every run: the rules may not be kept in this repository, and the
 # Actions cache can be written by other jobs.
 RULES_URL='https://semgrep.dev/c/p/default'
+# The image of the action shellcheck.
+SHELLCHECK='koalaman/shellcheck-alpine@sha256:9955be09ea7f0dbf7ae942ac1f2094355bb30d96fffba0ec09f5432207544002' # v0.11.0
+ZIZMOR='ghcr.io/zizmorcore/zizmor@sha256:ecd3ffe6158de1322e05a044ed43749bee12b1dccb7e1a7859bc6ac4b2a1c516' # 1.33.1
 
 fail() {
   echo "::error::security-scan: $1"
@@ -82,12 +88,20 @@ pull() {
   return 1
 }
 
+# have IMAGE NAME: pulls an image once.
+pulled=' '
+have() {
+  case "$pulled" in *" $1 "*) return 0 ;; esac
+  pull "$1" || { note "the image of $2 could not be pulled"; return 1; }
+  pulled="$pulled$1 "
+}
+
 # File names and scanner messages come from the change: stop the runner reading
-# them as commands.
+# them as commands, on both of the output streams.
 quietly() {
   local token="security-scan-$$-${RANDOM}${RANDOM}" status=0
   echo "::stop-commands::${token}"
-  "$@" || status=$?
+  "$@" 2>&1 || status=$?
   echo "::${token}::"
   return "$status"
 }
@@ -292,17 +306,24 @@ leave_out_secret_rules() {
   echo "security-scan: ${secret_rules} secret rules of ${total} are left out"
 }
 
-# code_copy SIDE: the files of a side without git data, with an ignore file that
-# holds what the caller excludes and nothing else.
-code_copy() {
+# copy_side SIDE FOLDER: the files of a side, without git data.
+copy_side() {
   [ -d "$work/$1" ] &&
-    mkdir "$work/code/$1" &&
-    tar -C "$work/$1" --exclude=./.git -cf - . | tar -C "$work/code/$1" -xf - &&
+    mkdir -p "$work/$2/$1" &&
+    tar -C "$work/$1" --exclude=./.git -cf - . | tar -C "$work/$2/$1" -xf -
+}
+
+# code_copy SIDE: a copy with an ignore file that holds what the caller excludes
+# and nothing else.
+code_copy() {
+  copy_side "$1" code &&
     find "$work/code/$1" -name .semgrepignore -prune -exec rm -rf {} + &&
     cp "$work/semgrepignore" "$work/code/$1/.semgrepignore"
 }
 
 # semgrep_scan SIDE
+# The report goes to a file. What the scanner says besides is kept by "quietly"
+# from being read as a command.
 semgrep_scan() {
   docker run --rm --network none -v "$work/code/$1:/src:ro" -v "$work/rules:/rules:ro" -w /src "$SEMGREP" \
     semgrep scan --config /rules/registry.yml ${left_out_rules[@]+"${left_out_rules[@]}"} \
@@ -311,7 +332,7 @@ semgrep_scan() {
 }
 
 semgrep_ready() {
-  pull "$SEMGREP" || { note "the image of Semgrep could not be pulled"; return 1; }
+  have "$SEMGREP" Semgrep || return 1
   fetch_rules || { note "the Semgrep rules could not be fetched"; return 1; }
   leave_out_secret_rules || { note "the fetched Semgrep rules cannot be read"; return 1; }
 }
@@ -336,5 +357,107 @@ if [ "$CODE_RULES" = true ]; then
   fi
   collect semgrep "${args[@]}"
 fi
+
+# --- files given to a scanner by name -------------------------------------
+#
+# Compose files and Terraform port blocks, shell scripts and workflows. These run
+# in every repository.
+
+# ready_KIND: what has to be there before the scanner runs.
+ready_compose() {
+  have "$SEMGREP" Semgrep
+}
+
+ready_shellcheck() {
+  have "$SHELLCHECK" shellcheck
+}
+
+ready_zizmor() {
+  have "$ZIZMOR" zizmor || return 1
+  [ -s "$work/zizmor-config/zizmor.yml" ] && return 0
+  mkdir -p "$work/zizmor-config" &&
+    python3 -I "$here/collect.py" zizmor-config --repo "$work/head" \
+      --owner "${GITHUB_REPOSITORY%%/*}" --out "$work/zizmor-config/zizmor.yml" ||
+    { note "the owner of the repository is not known, so zizmor has no settings"; return 1; }
+}
+
+# run_KIND SIDE: reads the files in "targets" and writes the report to a file.
+run_compose() {
+  copy_side "$1" plain &&
+    find "$work/plain/$1" -name .semgrepignore -prune -exec rm -rf {} + &&
+    : >"$work/plain/$1/.semgrepignore" || return 125
+  docker run --rm --network none -v "$work/plain/$1:/src:ro" \
+    -v "$here/config-rules.yml:/own/config-rules.yml:ro" -w /src "$SEMGREP" \
+    semgrep scan --config /own/config-rules.yml --metrics=off --disable-version-check \
+    --disable-nosem --no-git-ignore --timeout 30 --json --quiet -- "${targets[@]}" >"$work/compose-$1.json"
+}
+
+run_shellcheck() {
+  copy_side "$1" shell &&
+    python3 -I "$here/collect.py" disarm shellcheck --dir "$work/shell/$1" \
+      --targets "$work/targets-shellcheck-$1" || return 125
+  docker run --rm --network none -v "$work/shell/$1:/src:ro" -w /src "$SHELLCHECK" \
+    shellcheck --norc -f json1 -- "${targets[@]}" >"$work/shellcheck-$1.json"
+}
+
+run_zizmor() {
+  copy_side "$1" flows &&
+    python3 -I "$here/collect.py" disarm zizmor --dir "$work/flows/$1" \
+      --targets "$work/targets-zizmor-$1" || return 125
+  docker run --rm --network none -v "$work/flows/$1:/src:ro" -v "$work/zizmor-config:/cfg:ro" -w /src \
+    "$ZIZMOR" --offline --config /cfg/zizmor.yml --format json -- "${targets[@]}" >"$work/zizmor-$1.json"
+}
+
+# succeeded KIND STATUS: whether the scanner did its work. shellcheck and zizmor
+# also end with a status for what they found.
+succeeded() {
+  case "$1/$2" in
+    */0 | shellcheck/1 | zizmor/1[0-4]) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# scan_named KIND RESULT: scans both sides with one scanner.
+scan_named() {
+  local kind="$1" result="$2" side list file status name
+  case "$kind" in
+    compose) name='the rules' ;;
+    *) name="$kind" ;;
+  esac
+  errors_file="$work/errors-$kind"
+  : >"$errors_file"
+  args=(--head-dir "$work/head" --head-targets "$work/targets-$kind-head" --exclude "${EXCLUDE:-}")
+  for side in ${sides[@]+"${sides[@]}"}; do
+    list="$work/targets-$kind-$side"
+    quietly python3 -I "$here/collect.py" targets "$kind" --repo "$work/$side" \
+      --exclude "${EXCLUDE:-}" --out "$list" ||
+      { note "the files of the $side could not be listed for $name"; continue; }
+    targets=()
+    while IFS= read -r -d '' file; do
+      targets+=("$file")
+    done <"$list"
+    if [ "${#targets[@]}" -eq 0 ]; then
+      [ "$side" = head ] || args+=(--base-empty)
+      continue
+    fi
+    "ready_$kind" || continue
+    echo "security-scan: $name on ${#targets[@]} files of the $side"
+    status=0
+    quietly "run_$kind" "$side" || status=$?
+    succeeded "$kind" "$status" || note "$name ended with status $status on the $side"
+    if [ "$side" = head ]; then
+      args+=(--head-report "$work/$kind-head.json")
+    elif succeeded "$kind" "$status"; then
+      args+=(--base-dir "$work/base" --base-report "$work/$kind-base.json")
+    fi
+  done
+  quietly python3 -I "$here/collect.py" "$result" "${args[@]}" --errors "$errors_file" \
+    --out "$work/results/$kind.json" || fail "the result of $name could not be written"
+  [ -s "$work/results/$kind.json" ] || fail "the result of $name could not be written"
+}
+
+scan_named compose rules
+scan_named shellcheck shellcheck
+scan_named zizmor zizmor
 
 echo "results=$work/results" >>"${GITHUB_OUTPUT:?}"

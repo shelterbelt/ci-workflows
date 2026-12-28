@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Runs security-scan/config-rules.yml with the Semgrep that scan.sh uses, on
-# files made here. A stand-in cannot show that a rule matches, so this needs
-# docker and, on the first run, the network to pull the image. Without docker it
-# fails: rules that were not run are not known to work.
+# Runs the parts of security-scan that a stand-in cannot show, on files made
+# here: that security-scan/config-rules.yml matches, with the Semgrep that
+# scan.sh uses, and that a disarmed comment no longer switches a check off in the
+# shell checker and in zizmor. It needs docker and, on the first run, the network to
+# pull the images. Without docker it fails: what was not run is not known to work.
 # Written for bash 3.2 and later. Needs docker and jq.
 # TEST_FORMAT=tap prints TAP instead of the ticked list.
 set -uo pipefail
@@ -230,5 +231,47 @@ assert "and over IPv6" is ports/ipv6.tf terraform-ssh-open-to-the-world
 assert "ports 80 and 443 are not" is ports/web.tf ""
 assert "nor SSH for one address beside an open web port" is ports/narrow-ssh.tf ""
 assert "a range that a variable gives is not judged" is ports/variable.tf ""
+
+# --- comments that switch a check off --------------------------------------
+
+image_of() {
+  sed -n "s/^$1='\(.*\)'.*/\1/p" "${REPO_ROOT}/security-scan/scan.sh"
+}
+SHELLCHECK="$(image_of SHELLCHECK)"
+ZIZMOR="$(image_of ZIZMOR)"
+for image in "${SHELLCHECK}" "${ZIZMOR}"; do
+  docker image inspect "${image}" >/dev/null 2>&1 || docker pull --quiet "${image}" >/dev/null ||
+    { echo "The image ${image} cannot be pulled" >&2; exit 1; }
+done
+
+OFF="${TMP}/off"
+mkdir -p "${OFF}/.github/workflows"
+printf '#!/bin/sh\n# shellcheck disable=SC2045\nfor f in $(ls); do echo "$f"; done\n' >"${OFF}/run.sh"
+printf '#!/bin/sh\n#shellcheck source=none disable=SC2045\nfor f in $(ls); do echo "$f"; done\n' >"${OFF}/two.sh"
+printf 'name: w\non: push\npermissions: {}\njobs:\n  a:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: example/thing@v1 # zizmor: ignore[unpinned-uses]\n' \
+  >"${OFF}/.github/workflows/w.yml"
+printf './run.sh\0./two.sh\0' >"${TMP}/shell-targets"
+printf './.github/workflows/w.yml\0' >"${TMP}/flow-targets"
+
+# shell_codes: the codes of level error that shellcheck gives for the scripts.
+shell_codes() {
+  docker run --rm --network none -v "${OFF}:/src:ro" -w /src "${SHELLCHECK}" \
+    shellcheck --norc -f json1 -- ./run.sh ./two.sh |
+    jq -r '[.comments[] | select(.level == "error") | "SC\(.code)"] | join(" ")'
+}
+# audits: the audits that zizmor does not call ignored.
+audits() {
+  docker run --rm --network none -v "${OFF}:/src:ro" -w /src "${ZIZMOR}" \
+    --offline --format json -- ./.github/workflows/w.yml 2>/dev/null |
+    jq -r '[.[] | select(.ignored | not) | .ident] | unique | join(" ")'
+}
+
+section "comments that switch a check off"
+assert "as written, shellcheck is silenced" test -z "$(shell_codes)"
+python3 -I "${REPO_ROOT}/security-scan/collect.py" disarm shellcheck --dir "${OFF}" --targets "${TMP}/shell-targets"
+assert "disarmed, it reports what was switched off and nothing else" test "$(shell_codes)" = "SC2045 SC2045"
+assert "as written, zizmor is silenced" test -z "$(audits)"
+python3 -I "${REPO_ROOT}/security-scan/collect.py" disarm zizmor --dir "${OFF}" --targets "${TMP}/flow-targets"
+assert "disarmed, it reports what was switched off" test "$(audits)" = "unpinned-uses"
 
 finish

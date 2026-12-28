@@ -1,0 +1,167 @@
+# Own rules for what Trivy does not read: Compose files, Compose files written as
+# Jinja templates, and Terraform port blocks. scan.sh runs them with Semgrep on
+# the files that they are about.
+#
+# Every rule is of level ERROR: a finding the base does not have turns the
+# verdict red.
+rules:
+  # --- Compose files --------------------------------------------------------
+  #
+  # A setting counts wherever it stands in the file: one that services share
+  # through an anchor is written outside "services:".
+
+  - id: compose-privileged
+    languages: [yaml]
+    severity: ERROR
+    message: Service runs privileged
+    patterns:
+      - pattern: "privileged: $VALUE"
+      - metavariable-regex:
+          metavariable: $VALUE
+          regex: ^["']?(true|True|TRUE|yes|on)["']?$
+
+  - id: compose-host-namespace
+    languages: [yaml]
+    severity: ERROR
+    message: Service shares a host namespace
+    patterns:
+      - pattern-either:
+          - pattern: "network_mode: host"
+          - pattern: "pid: host"
+          - pattern: "ipc: host"
+
+  - id: compose-docker-socket
+    languages: [yaml]
+    severity: ERROR
+    message: Service can reach the Docker socket
+    patterns:
+      - pattern-either:
+          - pattern: |
+              volumes: [..., $VOLUME, ...]
+          - pattern: |
+              source: $VOLUME
+      - metavariable-regex:
+          metavariable: $VOLUME
+          regex: ^["']?(\$\{[A-Za-z0-9_]+:?-)?/(var/)?run/docker\.sock
+
+  - id: compose-dangerous-capability
+    languages: [yaml]
+    severity: ERROR
+    message: Service adds a dangerous capability
+    patterns:
+      - pattern: |
+          cap_add: [..., $CAPABILITY, ...]
+      - metavariable-regex:
+          metavariable: $CAPABILITY
+          regex: ^["']?(CAP_)?(ALL|SYS_ADMIN|SYS_PTRACE|SYS_MODULE|NET_ADMIN)["']?$
+
+  - id: compose-unconfined
+    languages: [yaml]
+    severity: ERROR
+    message: Service turns off a security profile
+    patterns:
+      - pattern: |
+          security_opt: [..., $OPTION, ...]
+      - metavariable-regex:
+          metavariable: $OPTION
+          regex: ^["']?(seccomp|apparmor)[:=]unconfined["']?$
+
+  # --- Compose files written as Jinja templates -----------------------------
+  #
+  # Such a file is not YAML, so these rules read lines. A value that a variable
+  # fills in is not judged.
+
+  - id: compose-template-privileged
+    languages: [regex]
+    severity: ERROR
+    message: Service runs privileged
+    paths:
+      include: ["*compose*.yml.j2", "*compose*.yaml.j2"]
+    pattern-regex: ^[ \t-]*privileged:[ \t]*["']?(true|True|TRUE|yes|on)["']?[ \t]*(#.*)?$
+
+  - id: compose-template-host-namespace
+    languages: [regex]
+    severity: ERROR
+    message: Service shares a host namespace
+    paths:
+      include: ["*compose*.yml.j2", "*compose*.yaml.j2"]
+    pattern-regex: ^[ \t-]*(network_mode|pid|ipc):[ \t]*["']?host["']?[ \t]*(#.*)?$
+
+  - id: compose-template-docker-socket
+    languages: [regex]
+    severity: ERROR
+    message: Service can reach the Docker socket
+    paths:
+      include: ["*compose*.yml.j2", "*compose*.yaml.j2"]
+    pattern-either:
+      - pattern-regex: ^[ \t]*(-[ \t]+|source:[ \t]*)["']?(\$\{[A-Za-z0-9_]+:?-)?/(var/)?run/docker\.sock
+      - pattern-regex: ^[ \t]*volumes:[ \t]*\[[^\]\n]*["'](\$\{[A-Za-z0-9_]+:?-)?/(var/)?run/docker\.sock
+
+  - id: compose-template-dangerous-capability
+    languages: [regex]
+    severity: ERROR
+    message: Service adds a dangerous capability
+    paths:
+      include: ["*compose*.yml.j2", "*compose*.yaml.j2"]
+    # Only an item of cap_add: the same word under cap_drop takes a right away.
+    pattern-either:
+      - pattern-regex: ^[ \t]*cap_add:[ \t]*(#.*)?\n([ \t]*(-.*|#.*|\{[%#].*)?\n)*?[ \t]*-[ \t]*["']?(CAP_)?(ALL|SYS_ADMIN|SYS_PTRACE|SYS_MODULE|NET_ADMIN)["']?[ \t]*(#.*)?$
+      - pattern-regex: ^[ \t]*cap_add:[ \t]*\[[^\]\n]*\b(CAP_)?(ALL|SYS_ADMIN|SYS_PTRACE|SYS_MODULE|NET_ADMIN)\b
+
+  - id: compose-template-unconfined
+    languages: [regex]
+    severity: ERROR
+    message: Service turns off a security profile
+    paths:
+      include: ["*compose*.yml.j2", "*compose*.yaml.j2"]
+    pattern-regex: ^[^#\n]*\b(seccomp|apparmor)[:=]unconfined\b
+
+  # --- Terraform port blocks ------------------------------------------------
+  #
+  # A port_info block opens a public port of an instance. Trivy has no check for
+  # it. Only values written out are judged: a range that a variable gives is not.
+
+  - id: terraform-ssh-open-to-the-world
+    languages: [hcl]
+    severity: ERROR
+    message: A port_info block opens SSH (port 22) to every address
+    patterns:
+      - pattern-inside: |
+          resource $TYPE $NAME {
+            ...
+          }
+      - pattern: |
+          port_info {
+            ...
+          }
+      - pattern-either:
+          - pattern: |
+              port_info {
+                ...
+                cidrs = [..., "0.0.0.0/0", ...]
+                ...
+              }
+          - pattern: |
+              port_info {
+                ...
+                ipv6_cidrs = [..., "::/0", ...]
+                ...
+              }
+      - pattern: |
+          port_info {
+            ...
+            from_port = $FROM
+            ...
+          }
+      - pattern: |
+          port_info {
+            ...
+            to_port = $TO
+            ...
+          }
+      - metavariable-comparison:
+          metavariable: $FROM
+          comparison: $FROM <= 22
+      - metavariable-comparison:
+          metavariable: $TO
+          comparison: $TO >= 22
