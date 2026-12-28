@@ -28,6 +28,7 @@ import posixpath
 import re
 import subprocess
 import sys
+import traceback
 from urllib.parse import quote
 
 # What counts as a file of a language, where GitHub does not say what CodeQL read.
@@ -86,7 +87,11 @@ def get(path, pages=False, accept=None):
         done = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
         if done.returncode != 0:
             said = done.stderr.decode("utf-8", "replace")
-            sys.stderr.write(said)
+            # The words of GitHub are not passed on: the log of a public
+            # repository is for anyone, and an answer can hold what a finding is.
+            status = re.search(r"\(HTTP (\d{3})\)", said)
+            print("codeql: GitHub did not answer a code scanning question"
+                  + (f" (HTTP {status[1]})" if status else ""), file=sys.stderr)
             raise NeverAnalysed() if "no analysis found" in said else Unreadable()
         text = done.stdout.decode("utf-8")
         return values(text) if pages else json.loads(text)
@@ -397,4 +402,9 @@ def main(work):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    try:
+        main(sys.argv[1])
+    except Exception as error:
+        # The message of an error can hold a value of a finding.
+        sys.exit(f"codeql.py stopped: {type(error).__name__} at line "
+                 f"{traceback.extract_tb(error.__traceback__)[-1].lineno}")

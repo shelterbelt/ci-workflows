@@ -14,6 +14,12 @@ WORKDIR holds what report.sh collected:
 and gets the folder out/ with summary.md, comment.md, baseline-candidate.json
 and verdict. A file that is missing was missing or unreadable.
 
+A CodeQL finding is written with its rule, file and line only when this run can
+tell that it is new. Every other one is its alert number and nothing else, in
+everything that is written here: GitHub shows code scanning results to people
+with write access only, and the report of a public repository is for anyone.
+That is not a setting, and it does not ask whether the repository is public.
+
 A result from another job may have been made next to code of the change, so it
 speaks for its one scanner only: see FROM_ANOTHER_JOB. No result file speaks for
 CodeQL.
@@ -30,6 +36,7 @@ import posixpath
 import re
 import secrets
 import sys
+import traceback
 from collections import Counter
 
 BLOCKING = ("critical", "high", "unknown")
@@ -43,6 +50,10 @@ FROM_ANOTHER_JOB = {"security-xcode": "xcode-analyzer"}
 # The severity of a CodeQL alert whose rule has no security severity, by its
 # level: only an error blocks.
 CODEQL_LEVELS = {"error": "high", "warning": "medium", "note": "low", "none": "low"}
+# How a CodeQL rule id starts, and what no id of another scanner does.
+CODEQL_RULE = re.compile(r"\b(actions|cpp|cs|go|java|js|py|rb|rust|swift)/[a-z0-9]")
+# More alert numbers than this are counted in the report; the log has each.
+NUMBERS_LISTED = 500
 
 
 # --- reading --------------------------------------------------------------
@@ -269,8 +280,16 @@ def parse_date(text):
     return datetime.date.fromisoformat(text)
 
 
+def of_codeql(raw):
+    """Whether an accept entry speaks of a CodeQL rule. Its id, path and reason
+    then say what a finding is, so the report does not repeat them."""
+    return isinstance(raw, dict) and bool(
+        CODEQL_RULE.search(json.dumps([raw.get("id"), raw.get("also")])))
+
+
 def entry_name(raw, index):
-    if isinstance(raw, dict) and is_text(raw.get("id")) and is_text(raw.get("path")):
+    if (not of_codeql(raw) and isinstance(raw, dict) and is_text(raw.get("id"))
+            and is_text(raw.get("path"))):
         return f"the entry for {raw['id']} in {raw['path']}"
     return f"entry {index + 1}"
 
@@ -290,7 +309,8 @@ def entry_problems(raw):
     if not isinstance(raw, dict):
         return ["it is not an object"]
     wrong = [f"{field} is missing or empty" for field in FIELDS if not is_text(raw.get(field))]
-    wrong += [f"unknown field {field}" for field in sorted(set(raw) - set(FIELDS + OPTIONAL))]
+    wrong += ["unknown field" if of_codeql(raw) else f"unknown field {field}"
+              for field in sorted(set(raw) - set(FIELDS + OPTIONAL))]
     if is_text(raw.get("expires")):
         try:
             parse_date(raw["expires"])
@@ -384,6 +404,50 @@ def codeql_known(codeql, numbers):
                    if a["number"] in numbers or (a["key"] is not None and a["key"] in keys))
 
 
+def names_rule(raw, alert):
+    """Whether an entry of an accept list, as written, names this alert."""
+    if not isinstance(raw, dict) or raw.get("path") != alert["path"]:
+        return False
+    also = raw.get("also")
+    return alert["rule"] == raw.get("id") or (isinstance(also, list) and alert["rule"] in also)
+
+
+def codeql_new_for_sure(codeql, change, base, entries, snapshot):
+    """The keys of the alerts that this run can tell are new, which alone may be
+    written with rule, file and line. change and base are the two baselines, or
+    None for one that is missing; entries are those of both accept lists as
+    written, or None when a list cannot be read. Whatever keeps the comparison
+    from being complete leaves an alert out."""
+    if codeql is None or entries is None:
+        return set()
+    branch = codeql["base"]
+    if codeql["pull_request"] and branch is None:
+        return set()
+    # The baseline that says what was there before this run.
+    before = change if snapshot else base
+    listed = set().union(*(side[1] for side in (change, base) if side))
+    known = codeql_known(codeql, listed)
+    # A number that cannot be read may stand for any alert.
+    read = set(branch["open"]) if branch else set()
+    read |= {alert["number"] for alert in codeql["alerts"] if alert["key"] is not None}
+    read |= {int(number) for number, alert in codeql["baseline"].items()
+             if alert and alert["key"] is not None}
+    found = set()
+    for alert in codeql["alerts"]:
+        key = str(alert["number"])
+        # Without a fingerprint an old finding under a new number looks new.
+        if alert["key"] is None or known[key]:
+            continue
+        # An entry that names it says it was there, whatever else is wrong.
+        if any(names_rule(raw, alert) for raw in entries):
+            continue
+        analysed_on_base = (codeql["pull_request"]
+                            and alert["category"] in branch["categories"])
+        if analysed_on_base or (before is not None and listed <= read):
+            found.add(key)
+    return found
+
+
 def judge_baseline(scans, changed, change, base, codeql):
     """Returns (effective, added, removed, unproven). The version of the base
     counts, plus those added entries for which the base has the finding."""
@@ -416,8 +480,9 @@ def judge_baseline(scans, changed, change, base, codeql):
 
 # --- judging --------------------------------------------------------------
 
-def judge(scans, entries, baseline, snapshot, today):
-    """Splits the findings of the head into new, accepted and existing."""
+def judge(scans, entries, baseline, snapshot, today, new_codeql):
+    """Splits the findings of the head into new, accepted and existing. A row is
+    hidden when it is a CodeQL finding of which only the number may be said."""
     rows = {"new": [], "accepted": [], "existing": []}
     totals = {name: Counter() for name in scans}
     for name, scan in scans.items():
@@ -442,8 +507,11 @@ def judge(scans, entries, baseline, snapshot, today):
                 parts = {"new": fresh, "existing": count - fresh}
             for status, number in parts.items():
                 if number:
+                    hidden = name == "codeql" and not (
+                        status == "new" and not expired and key in new_codeql)
                     rows[status].append({"scanner": name, "item": item, "count": number,
-                                         "entry": entry, "expired": expired})
+                                         "status": status, "entry": entry, "expired": expired,
+                                         "hidden": hidden})
                     totals[name][status] += number
     for listed in rows.values():
         listed.sort(key=lambda r: (RANK[r["item"]["severity"]], r["item"]["path"],
@@ -509,9 +577,14 @@ def safe_id(text):
     return re.sub(r"[^A-Za-z0-9._:/-]", "?", text)[:80]
 
 
+def alert_number(row):
+    return int(row["item"]["key"])
+
+
 def named(rows):
     """The ids of the findings, for the verdict."""
-    ids = sorted({safe_id(r["item"]["rule"]) for r in rows})
+    ids = sorted({f"CodeQL alert {alert_number(r)}" if r["hidden"] else safe_id(r["item"]["rule"])
+                  for r in rows})
     more = f" and {len(ids) - 10} more" if len(ids) > 10 else ""
     return ", ".join(ids[:10]) + more
 
@@ -550,19 +623,43 @@ def where(item):
     return md(item["path"]) + (f":{item['line']}" if item["line"] else "")
 
 
+def note_of(row):
+    """What may be said of a hidden finding beside its number."""
+    if row["expired"]:
+        return f" (blocks: its acceptance expired on {row['expired']})"
+    blocks = row["status"] == "new" and row["item"]["severity"] in BLOCKING
+    return " (blocks)" if blocks else ""
+
+
+def numbers_only(rows):
+    """The hidden findings of a section, by alert number."""
+    rows = sorted(rows, key=alert_number)
+    listed = ", ".join(f"alert {alert_number(r)}{note_of(r)}" for r in rows[:NUMBERS_LISTED])
+    if len(rows) > NUMBERS_LISTED:
+        listed += f" and {len(rows) - NUMBERS_LISTED} more, which the job log lists"
+    what = "1 finding" if len(rows) == 1 else f"{len(rows)} findings"
+    return [f"CodeQL, {what} without rule, file or line: {listed}.", "",
+            "Only a finding that this run can tell is new is described. People with write "
+            "access find each of these by its number under Security, Code scanning."]
+
+
 def finding_table(title, rows, extra_name="", extra=None):
+    hidden = [r for r in rows if r["hidden"]]
     head = [f"| Severity | Finding | Where | Package | What |{' ' + extra_name + ' |' if extra else ''}",
             f"|---|---|---|---|---|{'---|' if extra else ''}"]
     lines = []
     for row in rows:
+        if row["hidden"]:
+            continue
         item = row["item"]
         rule = md(item["rule"]) + (f" ({md(', '.join(item['also']))})" if item["also"] else "")
         times = f" (x{row['count']})" if row["count"] > 1 else ""
         line = (f"| {item['severity']} | {rule} | {where(item)}{times} | {md(item['package'])} "
                 f"| {md(item['title'])} |")
         lines.append(line + (f" {extra(row)} |" if extra else ""))
-    return block(f"### {title} ({sum(r['count'] for r in rows)})", lines or ["None."],
-                 head if lines else [])
+    tail = ([""] if lines else []) + numbers_only(hidden) if hidden else []
+    return block(f"### {title} ({sum(r['count'] for r in rows)})",
+                 lines or ([] if hidden else ["None."]), head if lines else [], tail)
 
 
 def paste_entries(rows, today, accept_path):
@@ -604,9 +701,10 @@ def covered_by(raw, scans):
     if not isinstance(raw, dict):
         return "matches nothing"
     found = sorted(
+        f"CodeQL alert {int(item['key'])}" if name == "codeql" else
         f"{item['severity']} {item['rule']} in {item['path']}"
         + (f" ({item['package']})" if item["package"] else "")
-        for scan in scans.values() for item in scan["head"].values() if covers(raw, item))
+        for name, scan in scans.items() for item in scan["head"].values() if covers(raw, item))
     return md("; ".join(found)) if found else "matches nothing"
 
 
@@ -643,10 +741,22 @@ def accept_changes(before, after, scans):
             return value
         return f"{described(old, field)} \u2192 {value}"
 
-    return sorted(
-        f"| {what} | {described(raw, 'id')} | {described(raw, 'path')} "
-        f"| {cell(old, raw, 'reason')} | {cell(old, raw, 'expires')} "
-        f"| {covered_by(raw, scans)} |" for what, old, raw in pairs)
+    def day(raw):
+        value = raw.get("expires") if isinstance(raw, dict) else None
+        return value if is_text(value) and re.fullmatch(r"[0-9-]{10}", value) else ""
+
+    def row(what, old, raw):
+        if not (of_codeql(raw) or of_codeql(old)):
+            return (f"| {what} | {described(raw, 'id')} | {described(raw, 'path')} "
+                    f"| {cell(old, raw, 'reason')} | {cell(old, raw, 'expires')} "
+                    f"| {covered_by(raw, scans)} |")
+        days = day(raw)
+        if old is not None and day(old) != days:
+            days = f"{day(old)} \u2192 {days}"
+        return (f"| {what} | a CodeQL entry | not shown | not shown | {days} "
+                f"| {covered_by(raw, scans)} |")
+
+    return sorted(row(*pair) for pair in pairs)
 
 
 # --- main -----------------------------------------------------------------
@@ -670,7 +780,7 @@ def main(work):
         scans["codeql"] = codeql_scan(codeql)
 
     accept_errors, notes = [], []
-    after = raw_entries(os.path.join(work, "accept.change"))
+    after = listed_now = raw_entries(os.path.join(work, "accept.change"))
     if after is None:
         accept_errors.append(f"{context['accept_path']} is missing or not a valid accept list")
         after = []
@@ -680,18 +790,22 @@ def main(work):
     change = read_baseline(os.path.join(work, "baseline.change"))
     if change is None:
         baseline_errors.append(f"{context['baseline_path']} is missing or not a valid baseline")
-        change = ({}, set())
 
     accept_rows, baseline_rows, baseline_added, baseline_removed, unproven = [], [], [], [], []
+    # For what may be named: the baselines and the accept lists as they were read,
+    # None for one that was not.
+    read_change, read_base, listed_before = change, None, []
+    if change is None:
+        change = ({}, set())
     if snapshot:
         effective = dict(change[0], codeql=codeql_known(codeql, change[1]))
     else:
-        before = raw_entries(os.path.join(work, "accept.base"))
+        before = listed_before = raw_entries(os.path.join(work, "accept.base"))
         if before is None:
             notes.append("There is no accept list to compare with, so every entry counts as added.")
             before = []
         accept_rows = accept_changes(before, after, scans)
-        base = read_baseline(os.path.join(work, "baseline.base"))
+        base = read_base = read_baseline(os.path.join(work, "baseline.base"))
         if base is None:
             notes.append("There is no baseline to compare with, so every entry counts as added.")
             base = ({}, set())
@@ -699,14 +813,22 @@ def main(work):
         effective, baseline_added, baseline_removed, unproven = judge_baseline(
             scans, None if changed is None else set(changed), change, base, codeql)
 
-    rows, totals = judge(scans, entries, effective, snapshot, today)
+    entries_named = (None if listed_now is None or listed_before is None
+                     else listed_now + listed_before)
+    new_codeql = codeql_new_for_sure(codeql, read_change, read_base, entries_named, snapshot)
+    rows, totals = judge(scans, entries, effective, snapshot, today, new_codeql)
     expired = [r for r in rows["new"] if r["expired"]]
     blocking = [r for r in rows["new"] if not r["expired"] and r["item"]["severity"] in BLOCKING]
 
-    warnings = [
-        f"the accept list entry for {e['id']} in {e['path']} matches nothing"
-        for e in entries
+    unmatched = [
+        e for e in entries
         if not any(covers(e, item) for scan in scans.values() for item in scan["head"].values())]
+    warnings = [f"the accept list entry for {e['id']} in {e['path']} matches nothing"
+                for e in unmatched if not of_codeql(e)]
+    stale = sum(1 for e in unmatched if of_codeql(e))
+    if stale:
+        warnings.append(
+            f"accept list entries for CodeQL rules that match no finding of this run: {stale}")
 
     # --- the verdict ------------------------------------------------------
     reasons = []
@@ -783,7 +905,7 @@ def main(work):
         return "yes" if row["item"]["severity"] in BLOCKING else "no"
 
     blocks.append(finding_table("New findings", rows["new"], "Blocks", why))
-    unaccepted = [r for r in rows["new"] if not r["expired"]]
+    unaccepted = [r for r in rows["new"] if not r["expired"] and not r["hidden"]]
     if unaccepted:
         blocks.append(paste_entries(unaccepted, today, context["accept_path"]))
     blocks.append(finding_table(
@@ -839,6 +961,9 @@ def main(work):
     for status in ("new", "accepted", "existing"):
         for row in rows[status]:
             item = row["item"]
+            if row["hidden"]:
+                print(f"{status} codeql alert {alert_number(row)}{note_of(row)}")
+                continue
             print(plain(f"{status} {item['severity']} {item['rule']} {item['path']}:{item['line']} "
                         f"{item['package']} (x{row['count']}): {item['title']}"))
     for line in about + failures + sorted(warnings) + accept_rows + baseline_rows:
@@ -848,4 +973,9 @@ def main(work):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    try:
+        main(sys.argv[1])
+    except Exception as error:
+        # The message of an error can hold a value of a finding.
+        sys.exit(f"evaluate.py stopped: {type(error).__name__} at line "
+                 f"{traceback.extract_tb(error.__traceback__)[-1].lineno}")

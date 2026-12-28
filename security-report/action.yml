@@ -1,5 +1,5 @@
 name: security-report
-description: One verdict over the scans of a job and GitGuardian's result, shown in the run summary; on a pull request it hands the text of the comment to security-comment
+description: One verdict over the scans of a job and GitGuardian's result, shown in the run summary; on a pull request it hands the text of the comment to security-comment. A CodeQL finding that is not new is shown as its alert number only
 
 inputs:
   results:
