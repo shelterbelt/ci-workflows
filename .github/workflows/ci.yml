@@ -37,10 +37,10 @@ jobs:
   # Runs the actions the way a caller would.
   smoke:
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 20
     permissions:
       contents: read
-      # coverage lists the artifacts of the run.
+      # coverage and maven-files.sh list the artifacts of the run.
       actions: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -110,6 +110,79 @@ jobs:
         run: |
           jq -es 'any(.[]; .Action == "pass" and .Test == "TestSmoke")' "$RUNNER_TEMP/tests/smoke-module.json"
           [ -s "$RUNNER_TEMP/coverage/smoke-module.out" ]
+
+      # security-scan with the real scanners. It posts no comment: no step here
+      # runs security-report.
+      - name: Run security-scan on this repository, as a caller does
+        id: security-scan
+        uses: ./security-scan
+        with:
+          code-rules: false
+      - name: security-scan ran every scanner without an error
+        env:
+          RESULTS: ${{ steps.security-scan.outputs.results }}
+        run: |
+          jq -r '.scanner + ": " + (.errors | tostring)' "$RESULTS"/*.json
+          jq -es 'length == 5 and all(.[]; .errors == [])' "$RESULTS"/*.json
+      - name: Build a repository with planted findings
+        run: bash tests/plant-fixtures.sh build "$RUNNER_TEMP/planted"
+      # As the job maven-packages of a caller: resolve, then upload.
+      - name: Resolve the Maven packages of the planted repository
+        id: maven
+        working-directory: ${{ runner.temp }}/planted
+        env:
+          ONLY: maven-packages
+          EVENT: push
+          REF_TYPE: branch
+        run: BEFORE="$(git rev-parse HEAD~1)" bash "$GITHUB_WORKSPACE/security-scan/scan.sh"
+      - name: Upload the POM files
+        id: maven-upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: security-maven
+          path: ${{ steps.maven.outputs.maven-files }}
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+      # As the job with the verdict: fetch by the digest of the upload.
+      - name: Fetch the POM files
+        id: maven-fetch
+        env:
+          NAME: security-maven
+          NEEDS: '{"maven-packages":{"result":"success","outputs":{"security-maven":"${{ steps.maven-upload.outputs.artifact-digest }}"}}}'
+          GH_TOKEN: ${{ github.token }}
+        run: bash security-scan/maven-files.sh
+      - name: Each planted finding is found, and only then is the verdict red
+        working-directory: ${{ runner.temp }}/planted
+        env:
+          EVENT: push
+          REF_TYPE: branch
+          CODE_RULES: 'true'
+          PYTHON_VERSION: '3.12'
+          TFVARS: .github/security-scan-variables.json
+          MAVEN_PACKAGES: security-maven
+          MAVEN_FILES_HOME: ${{ steps.maven-fetch.outputs.home }}
+          MAVEN_FILES_ERROR: ${{ steps.maven-fetch.outputs.error }}
+        run: |
+          # scan: the commit that is checked out, compared with the one before.
+          scan() {
+            : >"$RUNNER_TEMP/scan-output"
+            BEFORE="$(git rev-parse HEAD~1)" GITHUB_OUTPUT="$RUNNER_TEMP/scan-output" \
+              bash "$GITHUB_WORKSPACE/security-scan/scan.sh"
+            results="$(sed -n 's/^results=//p' "$RUNNER_TEMP/scan-output")"
+          }
+          fixtures="$GITHUB_WORKSPACE/tests/plant-fixtures.sh"
+          echo "== planted findings"
+          scan
+          bash "$fixtures" check planted "$results"
+          echo "== the safe commit"
+          bash "$fixtures" base .
+          scan
+          bash "$fixtures" check clean "$results"
+          echo "== the planted commit without its npm lockfile"
+          bash "$fixtures" drop-lockfile .
+          scan
+          bash "$fixtures" check unexamined "$results"
 
   lint:
     runs-on: ubuntu-24.04
