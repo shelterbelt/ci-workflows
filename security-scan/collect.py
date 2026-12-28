@@ -3,7 +3,9 @@ files that security-report reads, and records every tracked file that a scanner
 should have examined and did not.
 
     python3 -I collect.py trivy --head-dir DIR --head-report FILE
-                          [--base-report FILE] [--errors FILE] --out FILE
+                          [--head-python FILE --head-resolved FILE] [--base-report FILE]
+                          [--base-python FILE --base-resolved FILE] [--maven-given]
+                          [--variables PATH] [--errors FILE] --out FILE
     python3 -I collect.py semgrep --head-dir DIR --head-report FILE
                           [--base-dir DIR --base-report FILE] [--exclude LINES]
                           [--secret-rules N] [--errors FILE] --out FILE
@@ -14,6 +16,10 @@ should have examined and did not.
     python3 -I collect.py targets compose|shellcheck|zizmor --repo DIR [--exclude LINES] --out FILE
     python3 -I collect.py disarm shellcheck|zizmor --dir DIR --targets FILE
     python3 -I collect.py zizmor-config --repo DIR --owner NAME --out FILE
+    python3 -I collect.py inputs python|maven --repo DIR [--errors FILE] --out FILE
+    python3 -I collect.py pins --file FILE
+    python3 -I collect.py poms --from DIR --to DIR
+    python3 -I collect.py tfvars --repo DIR --path PATH --out FILE
 
 A report that was asked for and cannot be read is an error in the result, and a
 base that cannot be read is null, never empty.
@@ -23,6 +29,12 @@ Semgrep gets, and warns about an exclusion that matches nothing. "targets" lists
 the tracked files that a scanner is given, "disarm" takes from comments of the
 copy the power to switch a check off, and "zizmor-config" writes the settings
 that zizmor gets.
+
+"inputs" lists the manifests that have to be resolved, each with a hash of the
+files that say what it asks for, and refuses a Python requirements file that
+says where packages come from. "pins" checks that what was resolved names every
+package by name and version, "poms" copies the POM files and nothing else, and
+"tfvars" checks the file with Terraform variables.
 """
 
 import argparse
@@ -31,6 +43,7 @@ import json
 import os
 import posixpath
 import re
+import shutil
 import subprocess
 import sys
 
@@ -192,7 +205,7 @@ def declares_nothing(root, path):
         if name == "go.mod":
             return re.search(r"^\s*require\b", text, re.M) is None
         if name == "pom.xml":
-            return "<dependency>" not in text and "<parent>" not in text
+            return re.search(r"<([A-Za-z0-9_.-]+:)?(dependency|parent)\b", text) is None
         if name == "Podfile":
             return re.search(r"^\s*pod\s", text, re.M) is None
         if name == "composer.json":
@@ -222,7 +235,7 @@ def declares_nothing(root, path):
     return False
 
 
-def unexamined(root, files, packages, configs):
+def unexamined(root, files, packages, configs, maven_given):
     """Returns (errors, empty): what is tracked and nothing examined, and the
     lockfiles that declare nothing."""
     errors, empty = [], []
@@ -232,7 +245,11 @@ def unexamined(root, files, packages, configs):
             continue
         folder, name = posixpath.split(path)
         kind = configs.get(path, ("", 0))[0]
-        if name in LOCKFILES or is_requirements(path):
+        if name == "pom.xml" and not maven_given:
+            # Read without its packages resolved, it gives only a part of them.
+            errors.append(f"{path} is tracked and the input maven-packages is not given, "
+                          "so its packages were not resolved")
+        elif name in LOCKFILES or is_requirements(path):
             if packages.get(path, 0) > 0:
                 continue
             if declares_nothing(root, path):
@@ -256,6 +273,160 @@ def unexamined(root, files, packages, configs):
         if folder not in covered:
             errors.append(f"the Terraform folder {folder} was not examined")
     return errors, empty
+
+
+# --- what has to be resolved first ----------------------------------------
+
+# A token of a requirements line that may stay: none of them chooses where a
+# package comes from.
+REQUIREMENT_OPTIONS = ("--hash", "--require-hashes", "--pre", "--prefer-binary", "--only-binary",
+                       "--no-binary")
+INCLUDE = re.compile(r"^(?:(?:--requirement|--constraint)(?:=|\s+)|-[rc]\s*)(\S+)$")
+PIN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*(\[[^\]]*\])?==[A-Za-z0-9.!+*_-]+(\s*;.*)?$")
+
+
+def shown(text):
+    """A name from the change, fit for one line of the log."""
+    return "".join(c if c.isprintable() else " " for c in text)[:200]
+
+
+def requirement_lines(text):
+    joined = text.replace("\\\r\n", "").replace("\\\n", "")
+    for line in joined.splitlines():
+        line = re.sub(r"(^|\s)#.*$", "", line).strip()
+        if line:
+            yield line
+
+
+def python_closure(root, tracked, path, seen):
+    """What a requirements file asks for, as (path, content) of it and of every
+    file that it includes. Raises ValueError with the reason when it cannot be
+    resolved safely."""
+    if path in seen:
+        return []
+    seen.add(path)
+    text = read_text(root, path)
+    if text is None:
+        raise ValueError(f"{shown(path)} cannot be read")
+    found = [(path, text)]
+    for line in requirement_lines(text):
+        if "${" in line:
+            raise ValueError(f"{shown(path)} uses a variable of the job, so it is not resolved")
+        include = INCLUDE.match(line)
+        if include:
+            target = include.group(1)
+            name = posixpath.normpath(posixpath.join(posixpath.dirname(path), target))
+            if "://" in target or target.startswith("/") or name not in tracked:
+                raise ValueError(f"{shown(path)} includes {shown(target)}, which is not a tracked "
+                                 "file of the repository")
+            found += python_closure(root, tracked, name, seen)
+            continue
+        for token in line.split():
+            if token.startswith("-") and token.split("=")[0] not in REQUIREMENT_OPTIONS:
+                raise ValueError(f"{shown(path)} has an option that may say where packages come "
+                                 "from, so it is not resolved")
+    return found
+
+
+def note_errors(path, errors):
+    for error in errors:
+        print(f"security-scan: {error}")
+    if path:
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write("".join(error + "\n" for error in errors))
+
+
+def inputs(args):
+    files = regular_files(args.repo)
+    tracked = set(files)
+    listed, errors = [], []
+    for path in files:
+        if "node_modules" in path.split("/"):
+            continue
+        if args.kind == "maven":
+            if posixpath.basename(path) != "pom.xml":
+                continue
+            with open(os.path.join(args.repo, path), "rb") as handle:
+                listed.append((hashlib.sha256(handle.read()).hexdigest(), path))
+            continue
+        if not is_requirements(path) or declares_nothing(args.repo, path):
+            continue
+        try:
+            closure = python_closure(args.repo, tracked, path, set())
+        except ValueError as error:
+            errors.append(str(error))
+            continue
+        digest = hashlib.sha256(json.dumps(closure).encode("utf-8")).hexdigest()
+        listed.append((digest, path))
+    with open(args.out, "wb") as handle:
+        for digest, path in listed:
+            handle.write(f"{digest}\t{path}".encode("utf-8", "surrogateescape") + b"\0")
+    note_errors(args.errors, errors)
+
+
+def pins(args):
+    """Ends with status 1 when a package is not named by name and version:
+    the scanner would pass over such a line."""
+    with open(args.file, encoding="utf-8") as handle:
+        for line in handle:
+            line = line.strip()
+            if line and not line.startswith("#") and not PIN.match(line):
+                sys.exit(1)
+
+
+def poms(args):
+    count = 0
+    for folder, _, files in os.walk(args.source):
+        for name in files:
+            full = os.path.join(folder, name)
+            if not name.endswith(".pom") or os.path.islink(full):
+                continue
+            target = os.path.join(args.target, os.path.relpath(full, args.source))
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            shutil.copyfile(full, target)
+            count += 1
+    print(f"security-scan: {count} POM files are handed over")
+    if not count:
+        sys.exit(1)
+
+
+SECRET_KEY = re.compile(r"pass(word|wd|phrase)|secret|token|credential"
+                        r"|(private|api|access|auth)[_-]?key", re.I)
+
+
+def keys_of(value):
+    if isinstance(value, dict):
+        for key, inner in value.items():
+            yield key
+            yield from keys_of(inner)
+    elif isinstance(value, list):
+        for inner in value:
+            yield from keys_of(inner)
+
+
+def tfvars(args):
+    """Copies the file with Terraform variables, or ends with status 1 and the
+    reason as one line."""
+    def refuse(reason):
+        print(f"the file {shown(args.path)} of the input tfvars {reason}")
+        sys.exit(1)
+
+    if args.path not in regular_files(args.repo):
+        refuse("is not a tracked file of the scanned commit")
+    if not args.path.endswith(".json"):
+        refuse("does not end in .json")
+    try:
+        with open(os.path.join(args.repo, args.path), encoding="utf-8") as handle:
+            data = json.load(handle)
+        if not isinstance(data, dict):
+            raise ValueError("not an object")
+    except (OSError, ValueError):
+        refuse("cannot be read as a JSON object")
+    for key in keys_of(data):
+        if SECRET_KEY.search(key):
+            refuse(f"has the key {shown(key)}, which looks like a secret")
+    with open(args.out, "w", encoding="utf-8") as handle:
+        json.dump(data, handle)
 
 
 # --- what the caller excludes ---------------------------------------------
@@ -716,6 +887,27 @@ def side(packages, configs, found, empty=()):
     }
 
 
+def with_resolved(report, python_report, resolved_list):
+    """A requirements file was scanned in a resolved copy: its packages and
+    findings stand for those of the file itself."""
+    packages, configs, found = report
+    resolved = set(read_targets(resolved_list)) if resolved_list else set()
+    if not resolved:
+        return report
+    others, _, extra = read_report(python_report)
+    found = {key: item for key, item in found.items() if item["path"] not in resolved}
+    suffix = "/requirements.txt"
+    for path in resolved:
+        packages[path] = others.get(path + suffix, 0)
+    for item in extra.values():
+        path = item["path"][:-len(suffix)]
+        if item["path"].endswith(suffix) and path in resolved:
+            key = "|".join(key_part(part) for part in (path, item["package"], item["rule"]))
+            # The line is one of the resolved copy, which nobody can open.
+            add_finding(found, dict(item, path=path, line=0, key=key))
+    return packages, configs, found
+
+
 def trivy(args):
     errors = read_errors(args.errors)
 
@@ -724,10 +916,16 @@ def trivy(args):
         packages, configs, found = read_report(args.head_report)
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         errors.append("there is no readable report of the head")
+    try:
+        packages, configs, found = with_resolved(
+            (packages, configs, found), args.head_python, args.head_resolved)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        errors.append("there is no readable report of the resolved requirements of the head")
 
     empty = []
     try:
-        missed, empty = unexamined(args.head_dir, tracked_files(args.head_dir), packages, configs)
+        missed, empty = unexamined(args.head_dir, tracked_files(args.head_dir), packages, configs,
+                                   args.maven_given)
         errors += missed
     except (OSError, subprocess.CalledProcessError):
         errors.append("the tracked files of the head could not be listed")
@@ -735,14 +933,18 @@ def trivy(args):
     base = None
     if args.base_report:
         try:
-            base = side(*read_report(args.base_report))
+            base = side(*with_resolved(read_report(args.base_report), args.base_python,
+                                       args.base_resolved))
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             errors.append("there is no readable report of the base")
 
+    covers = "dependencies and configuration"
+    if args.variables:
+        covers += f", Terraform with the variables of {args.variables}"
     result = {
         "schema": 1,
         "scanner": "trivy",
-        "covers": "dependencies and configuration",
+        "covers": covers,
         "excluded": [],
         "head": side(packages, configs, found, empty),
         "base": base,
@@ -777,6 +979,10 @@ def main(argv):
         added.add_argument("--base-report")
         added.add_argument("--errors")
         added.add_argument("--out", required=True)
+    for flag in ("--head-python", "--head-resolved", "--base-python", "--base-resolved",
+                 "--variables"):
+        tools.choices["trivy"].add_argument(flag)
+    tools.choices["trivy"].add_argument("--maven-given", action="store_true")
     tools.choices["semgrep"].add_argument("--base-dir")
     tools.choices["semgrep"].add_argument("--exclude", default="")
     tools.choices["semgrep"].add_argument("--secret-rules", type=int)
@@ -807,6 +1013,24 @@ def main(argv):
     added = tool("zizmor-config", zizmor_config)
     added.add_argument("--repo", required=True)
     added.add_argument("--owner", default="")
+    added.add_argument("--out", required=True)
+
+    added = tool("inputs", inputs)
+    added.add_argument("kind", choices=("python", "maven"))
+    added.add_argument("--repo", required=True)
+    added.add_argument("--errors")
+    added.add_argument("--out", required=True)
+
+    added = tool("pins", pins)
+    added.add_argument("--file", required=True)
+
+    added = tool("poms", poms)
+    added.add_argument("--from", dest="source", required=True)
+    added.add_argument("--to", dest="target", required=True)
+
+    added = tool("tfvars", tfvars)
+    added.add_argument("--repo", required=True)
+    added.add_argument("--path", required=True)
     added.add_argument("--out", required=True)
 
     added = tool("exclusions", exclusions)

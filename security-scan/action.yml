@@ -1,22 +1,58 @@
 name: security-scan
-description: Scans the change and what it is compared with for vulnerable dependencies, unsafe settings, faults in shell scripts and workflows and, when asked, unsafe code, and leaves the findings on this runner for security-report
+description: Scans the change and what it is compared with for vulnerable dependencies, unsafe settings, faults in shell scripts and workflows and, when asked, unsafe code, and leaves the findings on this runner for security-report. With only, it resolves the Maven packages in a job of their own instead
 
 inputs:
   code-rules:
-    description: true reads the code with the Semgrep rules p/default, for a private repository; false for a public one, which has CodeQL
-    required: true
+    description: true reads the code with the Semgrep rules p/default, for a private repository; false for a public one, which has CodeQL. Must be given unless only is
+    required: false
   exclude:
     description: Files and folders of the repository that the code scanners, Semgrep and shellcheck, leave out, one per line. Settings are read everywhere. The report names each one and its number of files
+    default: ''
+  python-version:
+    description: Python version that the requirements files are resolved for, such as 3.12. Must be given when the repository has requirements files
+    required: false
+    default: ''
+  only:
+    description: maven-packages resolves the Maven packages and uploads their POM files as the artifact security-maven, and does nothing else. For a job named maven-packages that runs nothing but the checkout, actions/setup-java without its cache and this step, with contents read. A pom.xml names plugins that run while Maven resolves, so this never runs in the job with the verdict
+    required: false
+    default: ''
+  maven-packages:
+    description: security-maven, when the job maven-packages hands over the POM files. The calling job needs that job and actions read
+    required: false
+    default: ''
+  needs:
+    description: The needs context of the calling job, converted with toJSON; must be given with maven-packages
+    required: false
+    default: '{}'
+  github-token:
+    description: Token that reads the artifacts of the run, with maven-packages. The scanners do not get it
+    required: false
+    default: ${{ github.token }}
+  tfvars:
+    description: JSON file of the repository, its name ending in .json, with Terraform variables that switch on what is off by default. Keys that look like secrets are refused
+    required: false
     default: ''
 
 outputs:
   results:
     description: Folder with one result file per scanner, for the input results of security-report in the same job
     value: ${{ steps.scan.outputs.results }}
+  digest:
+    description: With only maven-packages, the digest of the artifact security-maven. The job declares it as its output security-maven
+    value: ${{ steps.upload.outputs.artifact-digest }}
 
 runs:
   using: composite
   steps:
+    # The only step with the token.
+    - id: maven
+      if: inputs.only == '' && inputs.maven-packages != ''
+      shell: bash
+      env:
+        NAME: ${{ inputs.maven-packages }}
+        NEEDS: ${{ inputs.needs }}
+        GH_TOKEN: ${{ inputs.github-token }}
+      run: bash "$GITHUB_ACTION_PATH/maven-files.sh"
     - id: scan
       shell: bash
       env:
@@ -26,4 +62,19 @@ runs:
         PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         CODE_RULES: ${{ inputs.code-rules }}
         EXCLUDE: ${{ inputs.exclude }}
+        ONLY: ${{ inputs.only }}
+        PYTHON_VERSION: ${{ inputs.python-version }}
+        TFVARS: ${{ inputs.tfvars }}
+        MAVEN_PACKAGES: ${{ inputs.maven-packages }}
+        MAVEN_FILES_HOME: ${{ steps.maven.outputs.home }}
+        MAVEN_FILES_ERROR: ${{ steps.maven.outputs.error }}
       run: bash "$GITHUB_ACTION_PATH/scan.sh"
+    - id: upload
+      if: inputs.only == 'maven-packages'
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: security-maven
+        path: ${{ steps.scan.outputs.maven-files }}
+        if-no-files-found: error
+        overwrite: true
+        retention-days: 1

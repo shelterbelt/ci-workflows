@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Scans the commit in the current folder, and the commit it is compared with, for
-# vulnerable dependencies and unsafe Dockerfile and Terraform settings (Trivy),
+# vulnerable dependencies and unsafe Dockerfile and Terraform settings (Trivy,
+# with Python requirements resolved by uv first),
 # unsafe Compose settings and open port blocks (own rules), faults in shell
 # scripts (shellcheck) and in workflows (zizmor) and, when asked, unsafe code
 # (Semgrep). It writes one result file per scanner for security-report.
@@ -12,6 +13,13 @@
 # CODE_RULES   true or false: whether Semgrep reads the code with p/default.
 # EXCLUDE      Files and folders that the code scanners, Semgrep and shellcheck,
 #              leave out, one per line.
+# ONLY         Empty, or maven-packages: resolve the Maven packages and nothing
+#              else, for the job that runs apart from the verdict.
+# PYTHON_VERSION  Python version that requirements files are resolved for.
+# MAVEN_PACKAGES  Name of the artifact with the POM files, when there is one.
+# MAVEN_FILES_HOME, MAVEN_FILES_ERROR  What maven-files.sh made of it: a folder
+#              with .m2/repository, or why there is none.
+# TFVARS       JSON file of the repository with Terraform variables, or empty.
 # GITHUB_REPOSITORY  owner/name: the owner's shared actions may be named by a tag.
 # RETRY_WAIT_SECONDS  Wait between two tries of a download. Default 10.
 #
@@ -19,7 +27,7 @@
 # docker, RUNNER_TEMP, GITHUB_OUTPUT and a Linux x86_64 runner. It scans
 # temporary copies of the two commits, never the folder it is called in. A
 # scanner in a container reads its copy only, has no network and gets no variable
-# of the job.
+# of the job. With ONLY=maven-packages it needs mvn and no docker.
 #
 # The result folder is written to the output "results". It is not uploaded:
 # security-report reads it in the same job, so that no other job of the run can
@@ -27,6 +35,11 @@
 # judged by security-report: the exit status is not 0 only when no result could
 # be written.
 set -euo pipefail
+
+UV_VERSION=0.14.0
+UV_SHA256=5ef099434875a9c9178db4c6d058b829f9b0619aaf9258ee38dec848acc216b9
+UV_NAME=uv-x86_64-unknown-linux-gnu
+UV_URL="https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/${UV_NAME}.tar.gz"
 
 VERSION=0.77.0
 SHA256=c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
@@ -47,10 +60,19 @@ fail() {
 
 here="$(cd "$(dirname "$0")" && pwd)"
 
-case "${CODE_RULES:-}" in
-  true | false) ;;
-  *) fail "the input code-rules must be true or false" ;;
+case "${ONLY:-}" in
+  '')
+    case "${CODE_RULES:-}" in
+      true | false) ;;
+      *) fail "the input code-rules must be true or false" ;;
+    esac
+    ;;
+  maven-packages) ;;
+  *) fail "the input only must be empty or maven-packages" ;;
 esac
+if [ -n "${PYTHON_VERSION:-}" ] && [[ ! "$PYTHON_VERSION" =~ ^3\.[0-9]{1,2}(\.[0-9]{1,3})?$ ]]; then
+  fail "the input python-version must be a version such as 3.12"
+fi
 
 work="$(mktemp -d "${RUNNER_TEMP:?}/security-scan.XXXXXX")" || fail "no temporary folder"
 mkdir "$work/results" "$work/bin" "$work/cache" "$work/code" "$work/rules" ||
@@ -192,6 +214,135 @@ if [ -n "$base_sha" ]; then
   fi
 fi
 
+# --- the Maven packages, in a job of their own ----------------------------
+#
+# A pom.xml, and a .mvn folder, name plugins and extensions that run while Maven
+# resolves. This part therefore runs in a job that does nothing else, and hands
+# over POM files only.
+
+# maven_resolve SIDE
+maven_resolve() {
+  local entry
+  while IFS= read -r -d '' entry; do
+    (cd "$work/$1" && mvn -B -ntp -f "./${entry#*$'\t'}" -Dmaven.repo.local="$work/m2" dependency:resolve) ||
+      return 1
+  done <"$work/poms-$1"
+}
+
+if [ "${ONLY:-}" = maven-packages ]; then
+  [ ! -s "$work/errors" ] || fail "the head and the base could not both be checked out"
+  for side in ${sides[@]+"${sides[@]}"}; do
+    quietly python3 -I "$here/collect.py" inputs maven --repo "$work/$side" --out "$work/poms-$side" ||
+      fail "the pom.xml files of the $side cannot be listed"
+  done
+  [ -s "$work/poms-head" ] || fail "there is no tracked pom.xml"
+  quietly maven_resolve head || fail "Maven could not resolve the packages of the head"
+  if [ -f "$work/poms-base" ] && ! cmp -s "$work/poms-head" "$work/poms-base"; then
+    quietly maven_resolve base || fail "Maven could not resolve the packages of the base"
+  fi
+  quietly python3 -I "$here/collect.py" poms --from "$work/m2" --to "$work/maven-files" ||
+    fail "there is no POM file to hand over"
+  echo "maven-files=$work/maven-files" >>"${GITHUB_OUTPUT:?}"
+  exit 0
+fi
+
+# --- Python requirements --------------------------------------------------
+#
+# A requirements file without fixed versions gives Trivy nothing. Each one is
+# resolved, with the files that it includes, without building any package.
+
+uv="$work/bin/$UV_NAME/uv"
+
+fetch_uv() {
+  local tarball="$work/uv.tar.gz" attempt sum
+  for attempt in 1 2 3; do
+    if curl --fail --silent --show-error --location --max-time 120 --output "$tarball" "$UV_URL"; then
+      break
+    fi
+    [ "$attempt" -lt 3 ] || { note "uv could not be downloaded"; return 1; }
+    sleep "${RETRY_WAIT_SECONDS:-10}"
+  done
+  sum="$(sha256sum "$tarball")" || { note "the checksum of uv could not be computed"; return 1; }
+  [ "${sum%% *}" = "$UV_SHA256" ] ||
+    { note "uv does not have the expected checksum, so it is not run"; return 1; }
+  tar -xzf "$tarball" -C "$work/bin" "$UV_NAME/uv" || { note "uv could not be unpacked"; return 1; }
+}
+
+# compile SIDE PATH OUTPUT
+compile() {
+  (cd "$work/$1" && "$uv" pip compile --no-build --no-config --no-python-downloads \
+    --python-version "$PYTHON_VERSION" --python-platform x86_64-unknown-linux-gnu \
+    --cache-dir "$work/uv-cache" --no-header --no-annotate -o "$3" "./$2")
+}
+
+# resolve_side SIDE: writes each resolved file to python-SIDE/PATH/requirements.txt
+# and its path to the list resolved-SIDE.
+resolve_side() {
+  local side="$1" digest path out name
+  while IFS=$'\t' read -r -d '' digest path; do
+    out="$work/python-$side/$path"
+    name="${path//[^[:print:]]/ }"
+    mkdir -p "$out" || { note "no folder for the resolved $name"; continue; }
+    if [ "$side" = base ] && [ "$(cat "$work/python-head/$path/digest" 2>/dev/null)" = "$digest" ]; then
+      cp "$work/python-head/$path/requirements.txt" "$out/requirements.txt" ||
+        { note "the resolved $name could not be copied"; continue; }
+    else
+      echo "security-scan: resolving $name of the $side"
+      quietly compile "$side" "$path" "$out/requirements.txt" ||
+        { note "$name could not be resolved"; rm -rf "$out"; continue; }
+      quietly python3 -I "$here/collect.py" pins --file "$out/requirements.txt" ||
+        { note "$name names a package by an address, so it cannot be checked"; rm -rf "$out"; continue; }
+      echo "$digest" >"$out/digest"
+    fi
+    printf '%s\0' "$path" >>"$work/resolved-$side"
+  done <"$work/python-inputs-$side"
+}
+
+for side in ${sides[@]+"${sides[@]}"}; do
+  quietly python3 -I "$here/collect.py" inputs python --repo "$work/$side" --errors "$errors_file" \
+    --out "$work/python-inputs-$side" ||
+    note "the requirements files of the $side could not be listed"
+done
+if [ -s "$work/python-inputs-head" ]; then
+  if [ -z "${PYTHON_VERSION:-}" ]; then
+    names="$(tr '\0' '\n' <"$work/python-inputs-head" | cut -f2- | tr '\n' ' ')"
+    note "python-version is not given, so the Python requirements were not resolved: ${names//[^[:print:]]/ }"
+  elif fetch_uv; then
+    for side in ${sides[@]+"${sides[@]}"}; do
+      [ ! -f "$work/python-inputs-$side" ] || resolve_side "$side"
+    done
+  fi
+fi
+
+# --- what Trivy reads besides the repository ------------------------------
+
+# Trivy reads Java packages from the Maven folder of its home folder. It gets one
+# of its own: empty, or with the files of the job maven-packages.
+home="$work/home"
+mkdir "$home" || fail "no temporary folder"
+if [ -n "${MAVEN_PACKAGES:-}" ]; then
+  if [ -n "${MAVEN_FILES_ERROR:-}" ]; then
+    note "$MAVEN_FILES_ERROR"
+  elif [ -n "${MAVEN_FILES_HOME:-}" ] && [ -d "$MAVEN_FILES_HOME/.m2/repository" ]; then
+    home="$MAVEN_FILES_HOME"
+  else
+    note "the Maven files were not fetched"
+  fi
+fi
+
+# The variables of the change are used for both sides, so that switching a
+# resource on does not make an old finding new.
+variables=()
+variables_path=''
+if [ -n "${TFVARS:-}" ]; then
+  if why="$(python3 -I "$here/collect.py" tfvars --repo "$work/head" --path "$TFVARS" --out "$work/tfvars.json")"; then
+    variables=(--tf-vars "$work/tfvars.json")
+    variables_path="$TFVARS"
+  else
+    note "${why:-the file of the input tfvars cannot be used}"
+  fi
+fi
+
 # --- Trivy ----------------------------------------------------------------
 
 trivy="$work/bin/trivy"
@@ -228,17 +379,23 @@ fetch_database() {
   return 1
 }
 
-# scan SIDE
-scan() {
-  (cd "$work/$1" && "$trivy" fs "${own[@]}" --ignorefile "$work/trivyignore" \
-    --scanners vuln,misconfig --include-dev-deps --list-all-pkgs --skip-db-update \
-    --timeout 10m --format json --output "$work/$1.json" .)
+# trivy_fs FOLDER REPORT ARGUMENT...: no server is asked about a Java package.
+trivy_fs() {
+  local folder="$1" report="$2"
+  shift 2
+  (cd "$folder" && env -u MAVEN_HOME -u M2_HOME HOME="$home" "$trivy" fs "${own[@]}" \
+    --ignorefile "$work/trivyignore" "$@" --include-dev-deps --list-all-pkgs --skip-db-update \
+    --offline-scan --timeout 10m --format json --output "$report" .)
 }
 
 if fetch_trivy && quietly fetch_database; then
   for side in ${sides[@]+"${sides[@]}"}; do
     echo "security-scan: scanning the $side"
-    quietly scan "$side" || note "Trivy failed on the $side"
+    quietly trivy_fs "$work/$side" "$work/$side.json" --scanners vuln,misconfig \
+      ${variables[@]+"${variables[@]}"} || note "Trivy failed on the $side"
+    [ -s "$work/resolved-$side" ] || continue
+    quietly trivy_fs "$work/python-$side" "$work/python-$side.json" --scanners vuln ||
+      note "Trivy failed on the resolved requirements of the $side"
   done
 fi
 
@@ -251,9 +408,14 @@ collect() {
   [ -s "$result" ] || fail "the result of $scanner could not be written"
 }
 
-args=(--head-dir "$work/head" --head-report "$work/head.json")
+args=(--head-dir "$work/head" --head-report "$work/head.json" --variables "$variables_path")
+[ -z "${MAVEN_PACKAGES:-}" ] || args+=(--maven-given)
+[ ! -s "$work/resolved-head" ] ||
+  args+=(--head-python "$work/python-head.json" --head-resolved "$work/resolved-head")
 if [ "$compared" = 1 ] && [ -n "$base_sha" ]; then
   args+=(--base-report "$work/base.json")
+  [ ! -s "$work/resolved-base" ] ||
+    args+=(--base-python "$work/python-base.json" --base-resolved "$work/resolved-base")
 fi
 collect trivy "${args[@]}"
 
