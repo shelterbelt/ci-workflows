@@ -5,7 +5,8 @@ the run summary, the pull request comment and the baseline candidate.
 
 WORKDIR holds what report.sh collected:
     context.json                     event, problems, changed files, secrets
-    results/<scan>/*.json            the result files of the scans
+    local/*.json                     the result files of the scans of this job
+    results/<scan>/*.json            the result files that come from other jobs
     accept.change, accept.base       the accept list on both sides
     baseline.change, baseline.base   the baseline on both sides
 and gets the folder out/ with summary.md, comment.md, baseline-candidate.json
@@ -95,37 +96,45 @@ def merge(found, item):
     old["also"] = sorted(set(old["also"]) | set(item["also"]))
 
 
-def read_scans(work, names, snapshot, problems):
-    scans = {}
+def result_files(work, names, problems):
+    """(what it is called in a problem, path) of each result file."""
+    found = [("of a scan of this job", path)
+             for path in sorted(glob.glob(os.path.join(glob.escape(work), "local", "*.json")))]
     for name in sorted(names):
         paths = sorted(glob.glob(os.path.join(glob.escape(work), "results", glob.escape(name), "*.json")))
         if not paths:
             problems.append(f"the scan {name} holds no result file")
-        for path in paths:
-            try:
-                result = read_result(path)
-            except (OSError, ValueError, KeyError, TypeError):
-                problems.append(f"the result of the scan {name} cannot be read")
-                continue
-            scan = scans.setdefault(result["scanner"], {
-                "covers": set(), "examined": [], "excluded": set(), "head": {},
-                "base": Counter(), "has_base": True, "compare": "base"})
-            scan["covers"].add(result["covers"])
-            scan["examined"] += result["head"]["examined"]
-            scan["excluded"] |= set(result["excluded"])
-            for item in result["head"]["findings"]:
-                merge(scan["head"], item)
-            if result["compare"] == "baseline":
-                scan["compare"] = "baseline"
-            if result["base"] is None:
-                scan["has_base"] = False
-                if result["compare"] == "base" and not snapshot:
-                    problems.append(
-                        f"{result['scanner']}: there is no result of what the change is compared with")
-            else:
-                for item in result["base"]["findings"]:
-                    scan["base"][item["key"]] += item["count"]
-            problems += [f"{result['scanner']}: {error}" for error in result["errors"]]
+        found += [(f"of the scan {name}", path) for path in paths]
+    return found
+
+
+def read_scans(work, names, snapshot, problems):
+    scans = {}
+    for what, path in result_files(work, names, problems):
+        try:
+            result = read_result(path)
+        except (OSError, ValueError, KeyError, TypeError):
+            problems.append(f"the result {what} cannot be read")
+            continue
+        scan = scans.setdefault(result["scanner"], {
+            "covers": set(), "examined": [], "excluded": set(), "head": {},
+            "base": Counter(), "has_base": True, "compare": "base"})
+        scan["covers"].add(result["covers"])
+        scan["examined"] += result["head"]["examined"]
+        scan["excluded"] |= set(result["excluded"])
+        for item in result["head"]["findings"]:
+            merge(scan["head"], item)
+        if result["compare"] == "baseline":
+            scan["compare"] = "baseline"
+        if result["base"] is None:
+            scan["has_base"] = False
+            if result["compare"] == "base" and not snapshot:
+                problems.append(
+                    f"{result['scanner']}: there is no result of what the change is compared with")
+        else:
+            for item in result["base"]["findings"]:
+                scan["base"][item["key"]] += item["count"]
+        problems += [f"{result['scanner']}: {error}" for error in result["errors"]]
     return scans
 
 

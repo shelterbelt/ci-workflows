@@ -170,10 +170,10 @@ scan() {
   : >"${TMP}/run/output"
   (
     cd "${REPO}" &&
-      env PATH="${TMP}/bin:${PATH}" CALLS="${TMP}/run/calls" RELEASE="${TMP}/release" \
+      env -u GIT_LFS_SKIP_SMUDGE PATH="${TMP}/bin:${PATH}" CALLS="${TMP}/run/calls" RELEASE="${TMP}/release" \
         REPORTS="${TMP}/run/reports" SEEN="${TMP}/run/seen" SUM="${SUM:-${SHA256}}" \
         RUNNER_TEMP="${TMP}/run/temp" GITHUB_OUTPUT="${TMP}/run/output" \
-        NAME="${NAME:-scan}" EVENT="${EVENT:-pull_request}" REF_TYPE="${REF_TYPE:-branch}" \
+        EVENT="${EVENT:-pull_request}" REF_TYPE="${REF_TYPE:-branch}" \
         BEFORE="${BEFORE:-}" PR_HEAD_SHA="${PR_HEAD_SHA-${head_of_pr:-}}" \
         bash "${SCRIPT}" >/dev/null 2>&1
   )
@@ -232,6 +232,17 @@ assert "Trivy gets its own ignore file" called "--ignorefile ${TMP}/run/temp/"
 assert "development dependencies are scanned" called "--include-dev-deps"
 assert "findings without a fix are not hidden" test -z "$(grep -e '--ignore-unfixed' "${TMP}/run/calls")"
 assert "telemetry is off" called "--disable-telemetry"
+
+# A filter that a .gitattributes of the change turns on stands for git-lfs.
+fresh
+in_repo config filter.probe.smudge "sh -c 'printf %s \"\${GIT_LFS_SKIP_SMUDGE:-unset}\" >>${TMP}/run/smudge; cat'"
+write .gitattributes 'version.txt filter=probe'
+commit attributes
+merged
+rm -f "${TMP}/run/smudge"
+scan
+assert "git is told to fetch no large files when it makes the copies" \
+  test "$(cat "${TMP}/run/smudge" 2>/dev/null)" = 11
 
 # --- what should have been examined ---------------------------------------
 
@@ -315,11 +326,6 @@ merged
 TRIVY_FAILS=1 scan
 assert "a failure of Trivy is an error" error "Trivy failed on the head"
 
-fresh
-merged
-NAME='a/b' scan
-assert "a name with other characters is refused" test "${status}" -ne 0
-
 # --- what is compared with what -------------------------------------------
 
 section "the base"
@@ -367,8 +373,9 @@ done
 
 section "the action"
 
+assert "no step uploads anything" test -z "$(grep -F 'upload-artifact' "${ACTION}")"
+assert "it has no input" test -z "$(grep -E '^inputs:' "${ACTION}")"
 # shellcheck disable=SC2016 # the text is looked for as it is written
-assert "the artifact is named after the scan" grep -q -F 'name: security-${{ inputs.name }}' "${ACTION}"
-assert "the name defaults to scan" grep -q -E '^ +default: scan$' "${ACTION}"
+assert "the folder of the results is its output" grep -q -F 'value: ${{ steps.scan.outputs.results }}' "${ACTION}"
 
 finish

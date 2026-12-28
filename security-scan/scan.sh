@@ -3,7 +3,6 @@
 # vulnerable dependencies and unsafe Dockerfile and Terraform settings (Trivy),
 # and writes one result file for security-report.
 #
-# NAME         Name of the scan: letters, digits, dot, dash and underscore.
 # EVENT        github.event_name
 # REF_TYPE     github.ref_type
 # BEFORE       github.event.before (pushes only)
@@ -14,9 +13,11 @@
 # RUNNER_TEMP, GITHUB_OUTPUT and a Linux x86_64 runner. It scans temporary
 # worktrees of the two commits, never the folder it is called in.
 #
-# The result folder is written to the output "results". Findings and scanner
-# errors are part of the result and judged by security-report: the exit status is
-# not 0 only when no result could be written.
+# The result folder is written to the output "results". It is not uploaded:
+# security-report reads it in the same job, so that no other job of the run can
+# write what is judged. Findings and scanner errors are part of the result and
+# judged by security-report: the exit status is not 0 only when no result could
+# be written.
 set -euo pipefail
 
 VERSION=0.77.0
@@ -29,9 +30,6 @@ fail() {
 }
 
 here="$(cd "$(dirname "$0")" && pwd)"
-name="${NAME:-scan}"
-[[ "$name" =~ ^[A-Za-z0-9._-]+$ ]] ||
-  fail "the name may hold letters, digits, dot, dash and underscore only"
 
 work="$(mktemp -d "${RUNNER_TEMP:?}/security-scan.XXXXXX")" || fail "no temporary folder"
 mkdir "$work/results" "$work/bin" "$work/cache" || fail "no temporary folder"
@@ -121,6 +119,10 @@ for folder, folders, files in os.walk(sys.argv[1]):
                 handle.write(changed)
 PY
 }
+
+# A .lfsconfig of the change names the address that large files are fetched
+# from. Nothing here needs them, so git is told not to fetch any.
+export GIT_LFS_SKIP_SMUDGE=1
 
 # worktree SIDE COMMIT
 worktree() {

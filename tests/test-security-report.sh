@@ -21,6 +21,8 @@ KEY='package-lock.json|lodash|CVE-1'
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/test-security-report.XXXXXX")" || exit 1
 trap 'rm -rf "${TMP}"' EXIT
 API="${TMP}/run/api"
+RES="${TMP}/run/results"  # the folder of the output "results" of security-scan
+TEXT="${TMP}/run/comment" # the text of the pull request comment of the last run
 
 checks=0
 failures=0
@@ -164,8 +166,8 @@ finding() {
       key: (if $n == "" then "\($p)|\($r)" else "\($p)|\($n)|\($r)" end), count: $c}'
 }
 
-# results HEAD BASE [FILTER]: the result of the scan "security-scan". HEAD and
-# BASE are findings, one per line; BASE may be the word null.
+# results HEAD BASE [FILTER]: the result of the scan of this job. HEAD and BASE
+# are findings, one per line; BASE may be the word null.
 results() {
   local head base=null
   head="$(jq -cs . <<<"$1")"
@@ -174,7 +176,16 @@ results() {
     {schema: 1, scanner: "trivy", covers: "dependencies and configuration", excluded: [],
      head: {examined: [{path: "package-lock.json", count: 493, unit: "packages"}], findings: $h},
      base: (if $b == null then null else {examined: [], findings: $b} end),
-     compare: "base", errors: []}' | jq "${3:-.}" | put "artifacts/security-scan/trivy.json"
+     compare: "base", errors: []}' | jq "${3:-.}" >"${RES}/trivy.json"
+}
+
+# artifact NAME SCANNER [FILTER]: a result file that another job uploaded, as the
+# Xcode analyzer writes it.
+artifact() {
+  jq -n --arg s "$2" '
+    {schema: 1, scanner: $s, covers: "1 of 1 file analyzed", excluded: [],
+     head: {examined: [{path: "App.m", count: 1, unit: "analyzed"}], findings: []},
+     base: null, compare: "baseline", errors: []}' | jq "${3:-.}" | put "artifacts/$1/$2.json"
 }
 
 # entry ID [PATH] [REASON] [EXPIRES]
@@ -235,7 +246,7 @@ files() {
 # A pull request without findings that passes.
 fresh() {
   rm -rf "${TMP}/run"
-  mkdir -p "${API}/artifacts" "${TMP}/run/temp"
+  mkdir -p "${API}/artifacts" "${TMP}/run/temp" "${RES}"
   : >"${TMP}/run/calls"
   : >"${TMP}/run/output"
   : >"${TMP}/run/summary"
@@ -278,13 +289,14 @@ direct() {
 # pull request defaults.
 report() {
   : >"${TMP}/run/summary"
+  : >"${TMP}/run/output"
+  rm -f "${TEXT}"
   log="$(
     env PATH="${TMP}/bin:${PATH}" CALLS="${TMP}/run/calls" API="${API}" \
       RUNNER_TEMP="${TMP}/run/temp" GITHUB_STEP_SUMMARY="${TMP}/run/summary" \
       GITHUB_OUTPUT="${TMP}/run/output" GITHUB_REPOSITORY=owner/repo \
       GITHUB_SHA="${M}" GITHUB_RUN_ID=7 \
-      ARTIFACTS="${NAMES-security-scan}" \
-      NEEDS="${NEEDS-{\"scan\":{\"result\":\"success\",\"outputs\":{\}\}\}}" \
+      RESULTS="${RESULTS-${RES}}" ARTIFACTS="${NAMES-}" NEEDS="${NEEDS-{\}}" \
       ACCEPT_FILE=.github/security-accept.json \
       BASELINE_FILE=.github/security-baseline.json \
       GH_TOKEN=token EVENT="${EVENT:-pull_request}" REF_TYPE="${REF_TYPE:-branch}" \
@@ -293,6 +305,9 @@ report() {
       bash "${SCRIPT}" 2>&1
   )"
   status=$?
+  local written
+  written="$(sed -n 's/^comment=//p' "${TMP}/run/output")"
+  [ -z "${written}" ] || cp "${written}" "${TEXT}"
 }
 
 push() {
@@ -326,7 +341,7 @@ no_summary() {
   ! grep -q -F -- "$1" "${TMP}/run/summary"
 }
 commented() {
-  grep -q -F -- "$1" "${API}/comment"
+  grep -q -F -- "$1" "${TEXT}"
 }
 called() {
   grep -q -F -- "$1" "${TMP}/run/calls"
@@ -636,19 +651,39 @@ assert "the report says where secrets are checked" summary "Secrets are not chec
 section "missing and broken results"
 
 fresh
-rm -rf "${API}/artifacts/security-scan"
+rm -rf "${RES}"
 report
-assert "a missing artifact is red" red
+assert "a folder of results that is not there is red" red_with "1 problems"
+assert "and the report says so" summary "there is no result of the scans of this job"
 
 fresh
-echo '{"schema": 1' | put "artifacts/security-scan/trivy.json"
+rm "${RES}/trivy.json"
+report
+assert "a folder without a result file is red" red
+assert "also when it holds other files" test "$(echo x >"${RES}/note.txt"; report; echo "${status}")" = 1
+
+fresh
+RESULTS='' report
+assert "results that are not given are red" red
+
+fresh
+RESULTS="${RES}/trivy.json" report
+assert "results that are a file and not a folder are red" red
+
+fresh
+echo '{"schema": 1' >"${RES}/trivy.json"
 report
 assert "an unreadable result is red" red
 
 fresh
-echo '{"schema": 1, "scanner": "trivy"}' | put "artifacts/security-scan/trivy.json"
+echo '{"schema": 1, "scanner": "trivy"}' >"${RES}/trivy.json"
 report
 assert "an incomplete result is red" red
+
+fresh
+report
+assert "without names of artifacts, none is listed or downloaded" not_called "actions/"
+assert "nor with gh run" not_called "gh run"
 
 fresh
 results '' '' '.errors = ["the database could not be downloaded"]'
@@ -666,54 +701,52 @@ results '' null '.compare = "baseline"'
 report
 assert "no base is right for a scan that compares with the baseline" green
 
+SCAN_OK='{"scan":{"result":"success","outputs":{}}}'
+
 fresh
-DOWNLOAD_FAILS=1 report
+artifact security-xcode xcode-analyzer
+NEEDS="${SCAN_OK}" NAMES=security-xcode DOWNLOAD_FAILS=1 report
 assert "a failed download is red" red
 
 fresh
-LIST_FAILS=1 report
+artifact security-xcode xcode-analyzer
+NEEDS="${SCAN_OK}" NAMES=security-xcode LIST_FAILS=1 report
 assert "a failed listing of the artifacts is red" red
 
 fresh
-NAMES='' report
-assert "no scan named is red" red
+artifact security-xcode xcode-analyzer
+NEEDS="${SCAN_OK}" NAMES=security-xcode report
+assert "the results of this job and of another are read together" green
+assert "each has its row" grep -q -F "| xcode-analyzer: " "${TMP}/run/summary"
 
 fresh
-results '' ''
-cp -R "${API}/artifacts/security-scan" "${API}/artifacts/security-xcode"
-NAMES='security-scan security-xcode' report
-assert "artifacts are named in full, and several are read" green
-
-fresh
-NEEDS='{"changes":{"result":"success","outputs":{"build":"false"}},"scan":{"result":"success","outputs":{}},"xcode":{"result":"skipped","outputs":{}}}' \
-  NAMES='security-scan security-xcode:build' report
+NEEDS='{"changes":{"result":"success","outputs":{"build":"false"}},"xcode":{"result":"skipped","outputs":{}}}' \
+  NAMES='security-xcode:build' report
 assert "name:output may be missing when changes wrote false" green
 assert "and is listed as not run" summary "security-xcode"
 
 fresh
-NEEDS='{"changes":{"result":"success","outputs":{"build":"true"}},"scan":{"result":"success","outputs":{}}}' \
-  NAMES='security-scan security-xcode:build' report
+NEEDS='{"changes":{"result":"success","outputs":{"build":"true"}}}' NAMES='security-xcode:build' report
 assert "name:output missing is red when changes wrote true" red
 
 fresh
-NEEDS='{"changes":{"result":"failure","outputs":{"build":"false"}},"scan":{"result":"success","outputs":{}}}' \
-  NAMES='security-scan security-xcode:build' report
+NEEDS='{"changes":{"result":"failure","outputs":{"build":"false"}}}' NAMES='security-xcode:build' report
 assert "name:output missing is red when changes failed" red
 
 fresh
-NEEDS='{"changes":{"result":"success","outputs":{}},"scan":{"result":"success","outputs":{}}}' \
-  NAMES='security-scan security-xcode:build' report
+NEEDS='{"changes":{"result":"success","outputs":{}}}' NAMES='security-xcode:build' report
 assert "name:output missing is red when the output is not there" red
 
 fresh
-NAMES='security-scan security-xcode:build' report
+NEEDS="${SCAN_OK}" NAMES='security-xcode:build' report
 assert "name:output missing is red without a job changes" red
 
 fresh
-results "${HIGH}" ''
-NEEDS='{"changes":{"result":"success","outputs":{"build":"false"}},"scan":{"result":"success","outputs":{}}}' \
-  NAMES='security-scan:build' report
-assert "an artifact that is there is judged also when it could be missing" red_with CVE-1
+artifact security-xcode xcode-analyzer \
+  '.head.findings = [{rule: "core.NullDereference", also: [], path: "App.m", package: "",
+    severity: "high", title: "T", line: 1, key: "core.NullDereference|App.m|h", count: 1}]'
+NEEDS='{"changes":{"result":"success","outputs":{"build":"false"}}}' NAMES='security-xcode:build' report
+assert "an artifact that is there is judged also when it could be missing" red_with core.NullDereference
 
 fresh
 NEEDS='{"scan":{"result":"failure","outputs":{}}}' report
@@ -727,10 +760,23 @@ fresh
 NEEDS='{"scan":{"result":"success","outputs":{}},"xcode":{"result":"skipped","outputs":{}}}' report
 assert "a skipped job is red when nothing explains it" red
 
-for broken in '' 'not json' '{}' '[]' '{"scan":{}}'; do
+for given in '' '{}'; do
+  fresh
+  NEEDS="${given}" report
+  assert "needs may be empty when no artifact is named: '${given}'" green
+done
+
+for broken in 'not json' '[]' '{"scan":{}}'; do
   fresh
   NEEDS="${broken}" report
   assert "needs that cannot be read is red: '${broken}'" red
+done
+
+for empty in '' '{}'; do
+  fresh
+  artifact security-xcode xcode-analyzer
+  NEEDS="${empty}" NAMES=security-xcode report
+  assert "needs may not be empty when an artifact is named: '${empty}'" red_with "problems"
 done
 
 # --- GitGuardian on a pull request ----------------------------------------
@@ -886,7 +932,7 @@ accept "${M}" "$(entry CVE-7 b/package-lock.json)" "$(entry CVE-404)"
 baseline "${M}" "${KEY}"
 report
 cp "${TMP}/run/summary" "${TMP}/first-summary"
-cp "${API}/comment" "${TMP}/first-comment"
+cp "${TEXT}" "${TMP}/first-comment"
 first="$(last)"
 fresh
 results "${HIGH}
@@ -896,7 +942,7 @@ accept "${M}" "$(entry CVE-404)" "$(entry CVE-7 b/package-lock.json)"
 baseline "${M}" "${KEY}"
 report
 assert "shuffled input gives the same summary byte for byte" cmp -s "${TMP}/first-summary" "${TMP}/run/summary"
-assert "and the same comment" cmp -s "${TMP}/first-comment" "${API}/comment"
+assert "and the same comment" cmp -s "${TMP}/first-comment" "${TEXT}"
 assert "and the same verdict" test "$(last)" = "${first}"
 
 columns() {
@@ -926,48 +972,45 @@ results '' '' '.head.findings = [range(4000) | {rule: "CVE-\(1000 + .)", also: [
 report
 assert "many findings keep their verdict" red
 assert "the summary stays within its limit" test "$(wc -c <"${TMP}/run/summary")" -lt 1000000
-assert "the comment stays within its limit" test "$(wc -c <"${API}/comment")" -lt 65000
+assert "the comment stays within its limit" test "$(wc -c <"${TEXT}")" -lt 65000
 assert "the summary says how many are left out" grep -q -E '[0-9]+ more are left out' "${TMP}/run/summary"
-assert "the comment says it too" grep -q -E '[0-9]+ more are left out' "${API}/comment"
+assert "the comment says it too" grep -q -E '[0-9]+ more are left out' "${TEXT}"
 assert "the log still lists the last one" logged CVE-4999
 
 # --- the comment ----------------------------------------------------------
 
-section "the comment"
+section "the text of the comment"
 
 fresh
 report
-assert "the first run writes the comment" grep -q -F "POST repos/owner/repo/issues/7/comments" "${API}/written"
-assert "it starts with its marker" test "$(head -n 1 "${API}/comment")" = "<!-- security-report -->"
+assert "a pull request hands the text of the comment over" test -s "${TEXT}"
+assert "it starts with its marker" test "$(head -n 1 "${TEXT}")" = "<!-- security-report -->"
+assert "nothing is written to the pull request" test ! -e "${API}/written"
+assert "and its comments are not asked for" not_called "issues/"
 assert "the baseline candidate is handed over" grep -q '^candidate=' "${TMP}/run/output"
 
 fresh
-jq -n '[{id: 5, user: {login: "someone"}, body: "<!-- security-report -->"},
-        {id: 6, user: {login: "github-actions[bot]"}, body: "<!-- security-report -->\nold"}]' |
-  put "issues/7/comments.json"
-report
-assert "a later run updates the same comment" grep -q -F "PATCH repos/owner/repo/issues/comments/6" "${API}/written"
-
-fresh
-COMMENT_FAILS=1 report
-assert "a comment that is refused leaves the verdict green" green
-assert "and warns" logged "::warning::security-report: the comment cannot be written"
-
-fresh
 results "${HIGH}" ''
-COMMENT_FAILS=1 report
-assert "and leaves a red verdict red" red_with CVE-1
+report
+assert "a red verdict hands the text over too" commented CVE-1
+
+pushed
+push
+assert "a push hands no text over" test ! -e "${TEXT}"
 
 fresh
-jq -n --arg h "${S}" '{head: {sha: $h}}' | put "pulls/7.json"
-report
-assert "a head that is no longer current leaves the comment alone" test ! -e "${API}/written"
+schedule
+assert "nor does a scheduled run" test ! -e "${TEXT}"
 
 # --- the action -----------------------------------------------------------
 
 section "the action"
 
 assert "a caller cannot set the date" grep -q -E "^ +SECURITY_TODAY: ''$" "${ACTION}"
-assert "the artifacts default to the one of security-scan" grep -q -E '^ +default: security-scan$' "${ACTION}"
+assert "no artifact is named by default" grep -q -E "^ +default: ''$" "${ACTION}"
+assert "the text of the comment is uploaded as security-comment" grep -q -E '^ +name: security-comment$' "${ACTION}"
+assert "also when the verdict is red" grep -q -F '!cancelled() && steps.report.outputs.comment' "${ACTION}"
+# shellcheck disable=SC2016 # the text is looked for as it is written
+assert "its digest is the output comment-digest" grep -q -F 'value: ${{ steps.comment.outputs.artifact-digest }}' "${ACTION}"
 
 finish

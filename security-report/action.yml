@@ -1,14 +1,18 @@
 name: security-report
-description: One verdict over the scans of a run and GitGuardian's result, shown in the run summary and one pull request comment
+description: One verdict over the scans of a job and GitGuardian's result, shown in the run summary; on a pull request it hands the text of the comment to security-comment
 
 inputs:
-  artifacts:
-    description: Space-separated names of the artifacts with results; security-scan names its artifact security-<name>
-    required: false
-    default: security-scan
-  needs:
-    description: The needs context of the calling job, converted with toJSON
+  results:
+    description: Folder with the result files of the scans that ran in this job, the output results of security-scan
     required: true
+  artifacts:
+    description: Space-separated names of result files that come from other jobs
+    required: false
+    default: ''
+  needs:
+    description: The needs context of the calling job, converted with toJSON; must be given when artifacts is not empty or the job has needs
+    required: false
+    default: '{}'
   accept-file:
     description: Path of the accept list in the repository
     required: false
@@ -18,9 +22,14 @@ inputs:
     required: false
     default: .github/security-baseline.json
   github-token:
-    description: Token that reads the run, the repository and the check runs, and writes the comment
+    description: Token that reads the repository, its pull requests and the check runs, and the artifacts of the run when artifacts is not empty
     required: false
     default: ${{ github.token }}
+
+outputs:
+  comment-digest:
+    description: On a pull request, the digest of the artifact security-comment with the text of the comment; else empty. The job declares it as its output security-comment
+    value: ${{ steps.comment.outputs.artifact-digest }}
 
 runs:
   using: composite
@@ -28,6 +37,7 @@ runs:
     - id: report
       shell: bash
       env:
+        RESULTS: ${{ inputs.results }}
         ARTIFACTS: ${{ inputs.artifacts }}
         NEEDS: ${{ inputs.needs }}
         ACCEPT_FILE: ${{ inputs.accept-file }}
@@ -37,7 +47,6 @@ runs:
         REF_TYPE: ${{ github.ref_type }}
         REF_NAME: ${{ github.ref_name }}
         BEFORE: ${{ github.event.before }}
-        PR_NUMBER: ${{ github.event.pull_request.number }}
         PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         # Only tests set the date. Set here, so that a caller cannot.
@@ -51,5 +60,15 @@ runs:
         name: baseline-candidate
         path: ${{ steps.report.outputs.candidate }}
         if-no-files-found: ignore
+        overwrite: true
+        retention-days: 7
+    # The text of the comment, for security-comment. Also when the verdict is red.
+    - id: comment
+      if: ${{ !cancelled() && steps.report.outputs.comment != '' }}
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: security-comment
+        path: ${{ steps.report.outputs.comment }}
+        if-no-files-found: error
         overwrite: true
         retention-days: 7

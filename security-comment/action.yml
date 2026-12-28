@@ -1,0 +1,23 @@
+name: security-comment
+description: Writes the report of security-report as one pull request comment, in a job of its own that reads no file of the change
+
+inputs:
+  needs:
+    description: The needs context of the calling job, converted with toJSON; it holds the digest that the job of security-report handed over
+    required: true
+  github-token:
+    description: Token that reads the artifacts of the run and writes the comment
+    required: false
+    default: ${{ github.token }}
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        NEEDS: ${{ inputs.needs }}
+        GH_TOKEN: ${{ inputs.github-token }}
+        EVENT: ${{ github.event_name }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      run: bash "$GITHUB_ACTION_PATH/comment.sh"

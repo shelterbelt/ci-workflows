@@ -1,21 +1,26 @@
 #!/usr/bin/env bash
 # Collects what evaluate.py judges: the results of the scans, the accept list and
 # the baseline on both sides, and GitGuardian's result. Then writes the run
-# summary and the pull request comment and ends with the verdict. It runs no code
-# of the change and needs no checkout.
+# summary and the text of the pull request comment, and ends with the verdict. It
+# runs no code of the change and needs no checkout. It writes nothing to the
+# repository: the comment is written by security-comment, in a job of its own.
 #
-# ARTIFACTS      Space-separated names of the artifacts that hold results, such as
-#                security-scan. name:output may be missing only when the job
+# RESULTS        Folder with the result files of the scans that ran in this job:
+#                the output "results" of security-scan.
+# ARTIFACTS      Space-separated names of result files that come from other jobs;
+#                may be empty. name:output may be missing only when the job
 #                "changes" succeeded and wrote exactly "false" to that output.
-# NEEDS          toJSON(needs).
+# NEEDS          toJSON(needs). May be empty or {} when ARTIFACTS is empty and
+#                the calling job needs no other.
 # ACCEPT_FILE    Path of the accept list in the repository.
 # BASELINE_FILE  Path of the baseline in the repository.
-# GH_TOKEN       contents: read, actions: read, checks: read, pull-requests: write.
-# EVENT, REF_TYPE, REF_NAME, BEFORE, PR_NUMBER, PR_HEAD_SHA, DEFAULT_BRANCH
+# GH_TOKEN       contents: read, checks: read, pull-requests: read; and
+#                actions: read when ARTIFACTS is not empty.
+# EVENT, REF_TYPE, REF_NAME, BEFORE, PR_HEAD_SHA, DEFAULT_BRANCH
 #                from the event.
 #
-# Needs GITHUB_REPOSITORY, GITHUB_SHA, GITHUB_RUN_ID, GITHUB_STEP_SUMMARY,
-# GITHUB_OUTPUT, RUNNER_TEMP, gh, jq and python3.
+# Needs GITHUB_REPOSITORY, GITHUB_SHA, GITHUB_STEP_SUMMARY, GITHUB_OUTPUT,
+# RUNNER_TEMP, gh, jq and python3, and GITHUB_RUN_ID when ARTIFACTS is not empty.
 #
 # The last line of the log is "security: passed" or "security: failed: ...".
 # Exit status: 0 passed, 1 anything else. Whatever cannot be read is a failure.
@@ -25,7 +30,6 @@ GITGUARDIAN_APP=46505
 CHECK_NAME='GitGuardian%20Security%20Checks'
 TRIES=30
 WAIT_SECONDS=10
-MARKER='<!-- security-report -->'
 
 here="$(cd "$(dirname "$0")" && pwd)"
 
@@ -36,7 +40,7 @@ stop() {
 }
 
 work="$(mktemp -d "${RUNNER_TEMP:?}/security-report.XXXXXX")" || stop "no temporary folder"
-mkdir "$work/results" "$work/out" || stop "no temporary folder"
+mkdir "$work/local" "$work/results" "$work/out" || stop "no temporary folder"
 : >"$work/errors"
 : >"$work/names"
 : >"$work/not_run"
@@ -67,7 +71,20 @@ api() {
 repo="${GITHUB_REPOSITORY:?}"
 sha="${GITHUB_SHA:?}"
 
-# --- the results of the scans ---------------------------------------------
+# --- the results of the scans of this job ---------------------------------
+
+found=0
+if [ -n "${RESULTS:-}" ] && [ -d "$RESULTS" ]; then
+  for file in "$RESULTS"/*.json; do
+    [ -f "$file" ] || continue
+    if cp "$file" "$work/local/"; then found=$((found + 1)); fi
+  done
+fi
+[ "$found" -gt 0 ] || problem "there is no result of the scans of this job"
+
+# --- the results that come from other jobs --------------------------------
+
+read -r -d '' -a scans <<<"${ARTIFACTS:-}" || true
 
 needs_read=false
 if printf '%s' "${NEEDS:-}" | jq -se '
@@ -77,7 +94,8 @@ if printf '%s' "${NEEDS:-}" | jq -se '
          and length > 0
          and all(.[]; type == "object" and (.result | type == "string")))' >/dev/null 2>&1; then
   needs_read=true
-else
+elif [ "${#scans[@]}" -gt 0 ] ||
+  { [ -n "${NEEDS:-}" ] && ! printf '%s' "$NEEDS" | jq -se 'length == 1 and .[0] == {}' >/dev/null 2>&1; }; then
   problem "needs is empty or malformed"
 fi
 
@@ -87,16 +105,17 @@ written_false() {
     '.changes.result == "success" and .changes.outputs[$output] == "false"' >/dev/null 2>&1
 }
 
-listing="$(api --paginate "repos/${repo}/actions/runs/${GITHUB_RUN_ID:?}/artifacts?per_page=100" \
-  --jq '.artifacts[] | select(.expired | not) | .name')" || {
-  problem "the artifacts of this run cannot be listed"
-  listing=''
-}
+listing=''
+if [ "${#scans[@]}" -gt 0 ]; then
+  listing="$(api --paginate "repos/${repo}/actions/runs/${GITHUB_RUN_ID:?}/artifacts?per_page=100" \
+    --jq '.artifacts[] | select(.expired | not) | .name')" || {
+    problem "the artifacts of this run cannot be listed"
+    listing=''
+  }
+fi
 
 # Whether a result is missing for a reason that "changes" gave.
 excused=false
-read -r -d '' -a scans <<<"${ARTIFACTS:-}" || true
-[ "${#scans[@]}" -gt 0 ] || problem "no scan is named"
 for scan in ${scans[@]+"${scans[@]}"}; do
   if [[ ! "$scan" =~ ^[A-Za-z0-9._-]+(:[A-Za-z0-9_-]+)?$ ]]; then
     problem "the name of a scan is not valid"
@@ -404,32 +423,14 @@ cat "$work/out/summary.md" >>"${GITHUB_STEP_SUMMARY:?}" || warn "the run summary
 echo "candidate=$work/out/baseline-candidate.json" >>"${GITHUB_OUTPUT:?}" ||
   warn "the baseline candidate is not handed over"
 
-# --- the pull request comment ---------------------------------------------
+# --- the text of the pull request comment ---------------------------------
 
-# One comment, updated in place, and only while this run's head is the head of
-# the pull request. A comment that cannot be written does not change the verdict.
-comment() {
-  local head ids id
-  head="$(api "repos/${repo}/pulls/${PR_NUMBER:?}" --jq .head.sha)" ||
-    { warn "the pull request cannot be read, so no comment is written"; return; }
-  if [ "$head" != "${PR_HEAD_SHA:-}" ]; then
-    echo "security-report: the pull request has a newer head, so its comment is left as it is"
-    return
-  fi
-  ids="$(api --paginate "repos/${repo}/issues/${PR_NUMBER}/comments?per_page=100" \
-    --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"${MARKER}\"))) | .id")" ||
-    { warn "the comments cannot be read, so no comment is written"; return; }
-  id="${ids%%$'\n'*}"
-  if [ -n "$id" ]; then
-    api --method PATCH "repos/${repo}/issues/comments/${id}" -F "body=@$work/out/comment.md" >/dev/null ||
-      warn "the comment cannot be updated"
-  else
-    api --method POST "repos/${repo}/issues/${PR_NUMBER}/comments" -F "body=@$work/out/comment.md" >/dev/null ||
-      warn "the comment cannot be written"
-  fi
-}
-
-[ "${EVENT:-}" != pull_request ] || comment
+# The action uploads it, red verdict or not, and hands its digest over to the job
+# that writes the comment.
+if [ "${EVENT:-}" = pull_request ]; then
+  echo "comment=$work/out/comment.md" >>"${GITHUB_OUTPUT:?}" ||
+    warn "the text of the comment is not handed over"
+fi
 
 verdict="$(cat "$work/out/verdict")" || stop "there is no verdict"
 [ "$verdict" = "security: passed" ] || echo "::error::security: see the run summary"
