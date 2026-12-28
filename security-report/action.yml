@@ -1,0 +1,79 @@
+name: security-report
+description: One verdict over the scans of a job and GitGuardian's result, shown in the run summary; on a pull request it hands the text of the comment to security-comment. A CodeQL finding that is not new is shown as its alert number only
+
+inputs:
+  results:
+    description: Folder with the result files of the scans that ran in this job, the output results of security-scan
+    required: true
+  artifacts:
+    description: Space-separated names of result files that come from other jobs
+    required: false
+    default: ''
+  needs:
+    description: The needs context of the calling job, converted with toJSON; must be given when artifacts is not empty or the job has needs
+    required: false
+    default: '{}'
+  accept-file:
+    description: Path of the accept list in the repository
+    required: false
+    default: .github/security-accept.json
+  baseline-file:
+    description: Path of the baseline in the repository
+    required: false
+    default: .github/security-baseline.json
+  codeql-languages:
+    description: Space-separated CodeQL languages of a public repository, such as javascript-typescript python actions. The calling job needs the jobs that analyse them and has a checkout. Empty for a private repository
+    required: false
+    default: ''
+  github-token:
+    description: Token that reads the repository, its pull requests and the check runs, the artifacts of the run when artifacts is not empty, and the code scanning results when codeql-languages is not empty
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  comment-digest:
+    description: On a pull request, the digest of the artifact security-comment with the text of the comment; else empty. The job declares it as its output security-comment
+    value: ${{ steps.comment.outputs.artifact-digest }}
+
+runs:
+  using: composite
+  steps:
+    - id: report
+      shell: bash
+      env:
+        RESULTS: ${{ inputs.results }}
+        ARTIFACTS: ${{ inputs.artifacts }}
+        NEEDS: ${{ inputs.needs }}
+        ACCEPT_FILE: ${{ inputs.accept-file }}
+        BASELINE_FILE: ${{ inputs.baseline-file }}
+        CODEQL_LANGUAGES: ${{ inputs.codeql-languages }}
+        GH_TOKEN: ${{ inputs.github-token }}
+        EVENT: ${{ github.event_name }}
+        REF_TYPE: ${{ github.ref_type }}
+        REF_NAME: ${{ github.ref_name }}
+        BEFORE: ${{ github.event.before }}
+        PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        # Only tests set the date. Set here, so that a caller cannot.
+        SECURITY_TODAY: ''
+      run: bash "$GITHUB_ACTION_PATH/report.sh"
+    # What the baseline would be now. A person copies it in through a pull
+    # request; nothing does so by itself.
+    - if: ${{ !cancelled() && steps.report.outputs.candidate != '' }}
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: baseline-candidate
+        path: ${{ steps.report.outputs.candidate }}
+        if-no-files-found: ignore
+        overwrite: true
+        retention-days: 7
+    # The text of the comment, for security-comment. Also when the verdict is red.
+    - id: comment
+      if: ${{ !cancelled() && steps.report.outputs.comment != '' }}
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: security-comment
+        path: ${{ steps.report.outputs.comment }}
+        if-no-files-found: error
+        overwrite: true
+        retention-days: 7

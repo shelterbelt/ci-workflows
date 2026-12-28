@@ -1,0 +1,16 @@
+{
+  "schema": 1,
+  "accepted": [
+    {"id": "CVE-2026-102268", "path": "security-scan/requirements/mobsfscan.txt", "package": "pyjwt", "reason": "No mobsfscan release allows a fixed version. The scan starts no server and verifies no token (not checked in the scanner's code).", "expires": "2027-03-28"},
+    {"id": "CVE-2026-102266", "path": "security-scan/requirements/mobsfscan.txt", "package": "pyjwt", "reason": "No mobsfscan release allows a fixed version. The scan starts no server and verifies no token (not checked in the scanner's code).", "expires": "2027-03-28"},
+    {"id": "CVE-2026-102267", "path": "security-scan/requirements/mobsfscan.txt", "package": "pyjwt", "reason": "No mobsfscan release allows a fixed version. The scan starts no server and verifies no token (not checked in the scanner's code).", "expires": "2027-03-28"},
+    {"id": "CVE-2026-102271", "path": "security-scan/requirements/mobsfscan.txt", "package": "pyjwt", "reason": "No mobsfscan release allows a fixed version. The scan starts no server and verifies no token (not checked in the scanner's code).", "expires": "2027-03-28"},
+    {"id": "CVE-2026-102272", "path": "security-scan/requirements/mobsfscan.txt", "package": "pyjwt", "reason": "No mobsfscan release allows a fixed version. The scan starts no server and verifies no token (not checked in the scanner's code).", "expires": "2027-03-28"},
+    {"id": "CVE-2026-102273", "path": "security-scan/requirements/mobsfscan.txt", "package": "pyjwt", "reason": "No mobsfscan release allows a fixed version. The scan starts no server and verifies no token (not checked in the scanner's code).", "expires": "2027-03-28"},
+    {"id": "GHSA-pxh4-856f-4h89", "path": "security-scan/requirements/mobsfscan.txt", "package": "pyjwt", "reason": "No mobsfscan release allows a fixed version. The scan starts no server and verifies no token (not checked in the scanner's code).", "expires": "2027-03-28"},
+    {"id": "CVE-2026-115563", "path": "security-scan/requirements/mobsfscan.txt", "package": "mcp", "reason": "No mobsfscan release allows a fixed version. The scan starts no server and verifies no token (not checked in the scanner's code).", "expires": "2027-03-28"},
+    {"id": "CVE-2026-52869", "path": "security-scan/requirements/mobsfscan.txt", "package": "mcp", "reason": "No mobsfscan release allows a fixed version. The scan starts no server and verifies no token (not checked in the scanner's code).", "expires": "2027-03-28"},
+    {"id": "CVE-2026-52870", "path": "security-scan/requirements/mobsfscan.txt", "package": "mcp", "reason": "No mobsfscan release allows a fixed version. The scan starts no server and verifies no token (not checked in the scanner's code).", "expires": "2027-03-28"},
+    {"id": "CVE-2026-59950", "path": "security-scan/requirements/mobsfscan.txt", "package": "mcp", "reason": "No mobsfscan release allows a fixed version. The scan starts no server and verifies no token (not checked in the scanner's code).", "expires": "2027-03-28"}
+  ]
+}

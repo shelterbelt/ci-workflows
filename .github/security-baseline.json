@@ -1,0 +1,39 @@
+{
+  "schema": 1,
+  "created": "2026-12-28",
+  "findings": {
+    "compose": [],
+    "mobsfscan": [],
+    "shellcheck": [
+      "SC2001|changes/changes.sh|b3c59c3a1964b275",
+      "SC2001|coverage/coverage.sh|1ea0b0cfc3033cf1",
+      "SC2001|test-count/test-count.sh|1ea0b0cfc3033cf1",
+      "SC2016|tests/test-coverage.sh|2f58e6c866126914",
+      "SC2016|tests/test-coverage.sh|ac0ac2dad41c5979",
+      "SC2016|tests/test-coverage.sh|ae67c50b965c2963",
+      "SC2016|tests/test-coverage.sh|b832a716615e5099",
+      "SC2016|tests/test-coverage.sh|f77c20b833ef930e",
+      "SC2016|tests/test-go-test.sh|9311e714c3af5b89",
+      "SC2016|tests/test-go-test.sh|98299d7512e4050c",
+      "SC2016|tests/test-go-test.sh|d08340c950a6f8e2",
+      "SC2016|tests/test-go-test.sh|d52ebf1ed75a80c2",
+      "SC2016|tests/test-shellcheck.sh|2a028b0f5c495fb5",
+      "SC2016|tests/test-shellcheck.sh|83cb327fbe8bc203",
+      "SC2016|tests/test-shellcheck.sh|961dbaf523195a3b",
+      "SC2016|tests/test-test-count.sh|7ab3587080cd23ca",
+      "SC2016|tests/test-test-count.sh|cee21fc3ecd497d7",
+      "SC2016|tests/test-test-count.sh|fb2b1dd8d26969ad",
+      "SC2016|tests/test-test-count.sh|fbbae0744ddf23f0",
+      "SC2016|tests/test-xcode-coverage.sh|5b1565bae71d034d",
+      "SC2016|tests/test-xcode-coverage.sh|5b1565bae71d034d",
+      "SC2016|tests/test-xcode-coverage.sh|6ebfd0014e7ecfcb",
+      "SC2016|tests/test-xcode-coverage.sh|6ebfd0014e7ecfcb",
+      "SC2034|tests/test-coverage.sh|a63855e8028425a6",
+      "SC2206|go-test/go-test.sh|da8475b147244f93",
+      "SC2254|coverage/coverage.sh|b5d4d9e609d5b2de"
+    ],
+    "trivy": [],
+    "zizmor": []
+  },
+  "codeql": []
+}

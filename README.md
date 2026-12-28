@@ -1,6 +1,6 @@
 # ci-workflows
 
-Shared GitHub Actions building blocks. Seven composite actions:
+Shared GitHub Actions building blocks. Eleven composite actions:
 
 | Action | What it does |
 |---|---|
@@ -11,6 +11,10 @@ Shared GitHub Actions building blocks. Seven composite actions:
 | `coverage` | Shows the coverage of a run, without ever failing it |
 | `shellcheck` | Checks the shell scripts of a repository for errors |
 | `go-test` | Tests one or more Go modules and shows only the failures |
+| `security-scan` | Scans a change for vulnerable dependencies, unsafe settings and code, and faults in scripts and workflows |
+| `security-report` | Turns the scans and GitGuardian's result into one verdict |
+| `security-comment` | Writes that report as one pull request comment |
+| `xcode-analyze` | Runs Xcode's static analyzer and hands its findings to the report |
 
 ## Referencing these actions
 
@@ -25,7 +29,8 @@ commit hash, with the version in a comment.
 
 `v1` moves only after this repository's own `ci-ok` check passes, one caller has
 passed with the new commit, and the owner approves. Until a change has been
-through that, try it by referencing its full commit hash.
+through that, try it by referencing its full commit hash. The same holds for a
+new action: it is there at `@v1` only once `v1` has moved to a commit that has it.
 
 ## gate
 
@@ -349,6 +354,542 @@ it needs it.
           retention-days: 1
 ```
 
+## security-scan
+
+Scans the commit that is checked out, and the commit it is compared with, and
+leaves one result file per scanner on the runner for `security-report`. It does
+not upload them.
+
+| Scanner | What it reads |
+|---|---|
+| Trivy | Lockfiles and Python requirements for known vulnerabilities, Dockerfiles and Terraform for unsafe settings |
+| Own rules | Compose files and Compose templates for unsafe settings, Terraform port blocks that open SSH to every address |
+| shellcheck | Every tracked `*.sh` file and every file whose first line names `sh` or `bash` |
+| zizmor | Workflows, actions and Dependabot settings |
+| mobsfscan | Objective-C and Swift files, for known unsafe patterns |
+| Semgrep `p/default` | Code, with `code-rules: true` only; its secret rules are left out |
+
+A change is compared with the base of the pull request, or with the commit before
+the push. A weekly or manual run compares nothing: `security-report` judges it
+against the baseline.
+
+A comment in a file cannot switch a check off: `trivy:ignore`, `nosemgrep`,
+`shellcheck disable=`, `zizmor: ignore` and `mobsf-ignore` have no effect, and
+Trivy and Semgrep ignore files of the repository are not read. The one exception
+on the settings side is a `.github/zizmor.yml` of the repository, which replaces
+the shared zizmor settings; the report says so.
+
+| Input | Required | Meaning |
+|---|---|---|
+| `code-rules` | yes, unless `only` is set | `true` reads the code with Semgrep, for a private repository; `false` for a public one, which has CodeQL. Every caller must give it: there is no default, and the step fails without it |
+| `exclude` | no | Files and folders that Semgrep, shellcheck and mobsfscan leave out, one per line. Every other check reads everything. The report names each one |
+| `python-version` | when the repository has requirements files | Python version they are resolved for, such as `3.12` |
+| `only` | no | `maven-packages`: resolve the Maven packages, upload their POM files, and do nothing else |
+| `maven-packages` | when the repository has a `pom.xml` | `security-maven`, the artifact of the job that ran with `only` |
+| `needs` | with `maven-packages` | `${{ toJSON(needs) }}` |
+| `github-token` | no, default the job token | Reads the artifacts of the run, with `maven-packages`. The scanners do not get it |
+| `tfvars` | no | Tracked JSON file with Terraform variables that switch on resources that are off by default. A key that looks like a secret is refused |
+| `dependency-review` | no | `${{ steps.<id>.outputs.vulnerable-changes }}` of `actions/dependency-review-action` run with `warn-only: true`. Public repositories |
+| `dependency-review-expected` | no, default `false` | `true` turns a pull request red when that output is missing |
+
+| Output | Meaning |
+|---|---|
+| `results` | Folder for the input `results` of `security-report` in the same job |
+| `digest` | With `only`, the digest of the artifact `security-maven` |
+
+The job runs on Linux x86_64 (`ubuntu-24.04`: the package list of mobsfscan is
+for its Python) with git, python3 and docker, and needs a checkout with
+`fetch-depth: 0`. Scanners are fixed releases, checked by checksum or image
+digest; packages are installed by hash. The Semgrep rules and Trivy's
+vulnerability database are fetched in every run.
+
+A file that should have been examined and was not turns the verdict red: a
+lockfile or manifest that declares packages and yields none, a manifest without
+a lockfile, a Dockerfile or Terraform folder that Trivy did not read, a tracked
+code file that Semgrep did not read (also one over its size limit of 1 MB, or of
+a kind it has no rules for), a `pom.xml` without `maven-packages`, requirements
+files without `python-version`, and a requirements file that says where packages
+come from. Exclude what is not this repository's code.
+
+The jobs of a private repository, together with `security-comment` below:
+
+```yaml
+  security:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      checks: read
+      pull-requests: read
+    outputs:
+      security-comment: ${{ steps.report.outputs.comment-digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: scan
+        uses: shelterbelt/ci-workflows/security-scan@v1
+        with:
+          code-rules: true
+      - id: report
+        if: ${{ !cancelled() }}
+        uses: shelterbelt/ci-workflows/security-report@v1
+        with:
+          results: ${{ steps.scan.outputs.results }}
+```
+
+### Maven projects
+
+A `pom.xml` names plugins that run while Maven resolves, so the packages are
+resolved in a job of their own, named `maven-packages`, that does nothing else:
+
+```yaml
+  maven-packages:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      security-maven: ${{ steps.resolve.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+      - id: resolve
+        uses: shelterbelt/ci-workflows/security-scan@v1
+        with:
+          only: maven-packages
+```
+
+The job `security` then has `needs: [maven-packages]`,
+`if: ${{ !cancelled() }}` and `actions: read`, gives `security-scan` the inputs
+`maven-packages: security-maven` and `needs: ${{ toJSON(needs) }}`, and gives
+`security-report` the same `needs`.
+
+## security-report
+
+Judges the results of the scans, GitGuardian's result for secrets and, in a
+public repository, what CodeQL found, and ends with one line:
+`security: passed` or `security: failed: ...`. It writes the run summary, and on
+a pull request hands the text of the comment to `security-comment`.
+
+**The scan and the verdict are one job, `security`.** Every job of a run can write
+or replace an artifact, so a result that travels between jobs could be forged by a
+job that runs code of the change. The results therefore stay on this job's disk.
+**Add nothing else to this job**: no step that runs a command of the repository,
+no cache, no right to write. Any of those would let a change alter its own
+verdict.
+
+**A file from another job** counts only with that job's digest. The job that makes
+it uploads it with `actions/upload-artifact` and declares the step's
+`artifact-digest` as a job output of the same name as the artifact. No other job
+can write that output. The file is downloaded, its SHA-256 compared with the
+digest, and only then unpacked. A missing or different digest is red. Two such
+files exist: `security-maven` (read by `security-scan`) and `security-xcode` (the
+input `artifacts`, which takes no other, and only the analyzer's findings from
+it).
+
+| Input | Required | Meaning |
+|---|---|---|
+| `results` | yes | The output `results` of `security-scan` |
+| `artifacts` | no | Result files of other jobs: `security-xcode`, or `security-xcode:build` when the job may be skipped because `changes` wrote `false` to its output `build` |
+| `needs` | when the job has `needs` or `artifacts` is given | `${{ toJSON(needs) }}` |
+| `accept-file` | no, default `.github/security-accept.json` | The accept list |
+| `baseline-file` | no, default `.github/security-baseline.json` | The baseline |
+| `codeql-languages` | no | Space-separated CodeQL languages of a public repository. Empty for a private one |
+| `github-token` | no, default the job token | Reads the repository, pull requests, check runs, artifacts and code scanning results |
+
+| Output | Meaning |
+|---|---|
+| `comment-digest` | On a pull request, the digest of the text of the comment. Declare it as the job output `security-comment` |
+
+Permissions: `contents: read`, `checks: read`, `pull-requests: read`;
+`actions: read` when a file comes from another job; `security-events: read` with
+`codeql-languages`. The GitGuardian app must be installed on the repository: its
+check is how secrets are judged.
+
+**What turns the verdict red:**
+
+- a new finding of severity critical, high or unknown (others are listed only)
+- an accept entry that has expired while its finding is still there
+- an accept list or baseline that is missing, unreadable or wrong
+- a baseline entry that is added without proof
+- a scan that failed, or a file that was not examined
+- a job that `security` needs did not succeed
+- no success from GitGuardian
+
+On a pull request and on a push, a finding of Trivy, Semgrep, the own rules,
+shellcheck, zizmor or mobsfscan is new when the commit compared with does not have
+it. A finding of the Xcode analyzer is new when the baseline does not have it, and
+a finding of CodeQL when neither the baseline nor, on a pull request, the base
+branch has it. On a weekly or manual run everything is judged against the
+baseline.
+
+**Two files in each repository.** The accept list holds what the owner accepted,
+each with a reason and a date:
+
+```json
+{"schema": 1, "accepted": [
+  {"id": "CVE-0000-00000", "path": "package-lock.json", "package": "example",
+   "reason": "The function is not used", "expires": "2027-03-31"}
+]}
+```
+
+`id`, `path`, `reason` and `expires` are required; `package` and `also` (a list of
+further ids) are optional. The baseline holds the findings that were there when
+scanning began:
+
+```json
+{"schema": 1, "created": "2027-01-01", "findings": {}, "codeql": []}
+```
+
+For the first baseline, start `ci.yml` by hand, download the artifact
+`baseline-candidate` of that run, read each finding, and commit it through a pull
+request. CodeQL findings appear in it as alert numbers only.
+
+A repository that scans also has `.github/workflows/security.yml`, which runs
+the same jobs once a week and by hand, without `security-comment` and without a `ci-ok`.
+
+**A public repository** also has CodeQL, set up in the workflow (CodeQL's default
+setup stays off), and dependency review:
+
+```yaml
+  codeql:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [javascript-typescript, actions]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: none
+          trap-caching: false
+          dependency-caching: false
+        env:
+          CODEQL_OVERLAY_DATABASE_MODE: none
+      - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          category: /language:${{ matrix.language }}
+
+  security:
+    needs: [codeql]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      checks: read
+      pull-requests: read
+      security-events: read
+    outputs:
+      security-comment: ${{ steps.report.outputs.comment-digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: review
+        if: github.event_name == 'pull_request'
+        uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+        with:
+          warn-only: true
+          fail-on-severity: low
+          fail-on-scopes: runtime, development, unknown
+          license-check: false
+      - id: scan
+        if: ${{ !cancelled() }}
+        uses: shelterbelt/ci-workflows/security-scan@v1
+        with:
+          code-rules: false
+          dependency-review: ${{ steps.review.outputs.vulnerable-changes }}
+          dependency-review-expected: true
+      - id: report
+        if: ${{ !cancelled() }}
+        uses: shelterbelt/ci-workflows/security-report@v1
+        with:
+          results: ${{ steps.scan.outputs.results }}
+          needs: ${{ toJSON(needs) }}
+          codeql-languages: javascript-typescript actions
+```
+
+### Existing CodeQL findings
+
+GitHub shows code scanning results only to people with write access, but the
+report of a public repository is for anyone. A CodeQL finding is therefore
+described with rule, file and line only when the run can tell that it is new.
+Every other one, existing or accepted, appears as a count and its alert number in
+the comment, the run summary and the log. Look the number up under Security, Code
+scanning.
+
+That stops short of hiding them in these cases:
+
+- A change that edits a flagged line, or the lines right after it, gives the
+  finding a new fingerprint. It then counts as new and is named, here and by
+  GitHub's own check.
+- A finding that a weekly, manual or push run reports for the first time, and that
+  neither the baseline nor the accept list holds, counts as new and is named. A newer CodeQL query can
+  cause that for old code.
+- An accept entry for a CodeQL finding puts its rule and path into the accept
+  list, which is a public file in a public repository.
+- GitHub's own check `CodeQL` annotates the alerts that it takes to be new with
+  file, line and rule, for anyone to read.
+- **Do not re-run a public repository's run with debug logging.** The CodeQL
+  action then uploads its databases, logs and results as artifacts, which any
+  signed-in user can download.
+
+## security-comment
+
+Writes the report as one pull request comment and updates it in place, only while
+the commit of the run is still the head of the pull request. It is a job of its
+own because it needs the right to write. It needs no checkout, takes the text only
+with the digest that `security` handed over, and never fails a run: what goes
+wrong is a warning.
+
+| Input | Required | Meaning |
+|---|---|---|
+| `needs` | yes | `${{ toJSON(needs) }}` |
+| `github-token` | no, default the job token | Reads the artifacts of the run and writes the comment |
+
+Permissions: `actions: read`, `pull-requests: write`.
+
+```yaml
+  security-comment:
+    needs: [security]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      pull-requests: write
+    steps:
+      - uses: shelterbelt/ci-workflows/security-comment@v1
+        with:
+          needs: ${{ toJSON(needs) }}
+
+  ci-ok:
+    needs: [build, security, security-comment]
+    if: always()
+    # ... calls gate, as above
+```
+
+## xcode-analyze
+
+Runs Xcode's static analyzer on one scheme without signing and adds what it found
+to the result file `xcode-analyzer.json`. It is for Objective-C and C: it does not
+cover Swift, and the report says how many Swift files that leaves out. Call it
+once per scheme with the same `output` folder, and the calls add up to one count.
+
+| Input | Required | Meaning |
+|---|---|---|
+| `kind` | yes | `project` or `workspace` |
+| `path` | yes | Path of the `.xcodeproj` or `.xcworkspace` |
+| `scheme` | yes | Scheme name |
+| `destination` | no, default `generic/platform=iOS Simulator` | `xcodebuild` destination |
+| `exclude` | no | Paths that are not this repository's code, one per line, such as `Pods/`. One given to any call holds for the whole result |
+| `output` | yes | Folder for the result file |
+
+A tracked `.m`, `.mm` or `.c` file that no call analyzed turns the verdict red: add
+its target to the scheme's Analyze action, or exclude it. Findings of the
+`core.`, `unix.`, `osx.`, `security.` and `cplusplus.` checkers (localization
+checks apart), a null passed to a `nonnull` parameter and a null returned from a
+`nonnull` method are high. The rest are medium and only listed.
+
+The analyzer builds the project, so it runs on macOS in the job with the other
+Xcode steps. Permissions: `contents: read`. The result goes to `security` as a
+file of another job:
+
+```yaml
+  xcode:
+    runs-on: xcode-27
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      security-xcode: ${{ steps.analysis.outputs.artifact-digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # First, and uploaded before anything runs the tests of the change.
+      - uses: shelterbelt/ci-workflows/xcode-analyze@v1
+        with:
+          kind: project
+          path: App/App.xcodeproj
+          scheme: App
+          output: ${{ runner.temp }}/analysis
+      - id: analysis
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: security-xcode
+          path: ${{ runner.temp }}/analysis
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+```
+
+The job `security` then has `needs: [xcode]`, `if: ${{ !cancelled() }}` and
+`actions: read`, and gives `security-report` the inputs
+`artifacts: security-xcode` and `needs: ${{ toJSON(needs) }}`.
+
+## When the check is red
+
+The one check that decides is `ci-ok`: public repositories require it for a
+merge, and in private ones it is the rule to wait for it. GitHub's own check
+`CodeQL` (code scanning results) can be red as well and is not required.
+
+Open the run. The summary of the job `security`, and on a pull request the
+comment, start with the reasons.
+
+**A new finding.** Fix it, or accept it:
+
+1. Copy the line that the report prints for it into the list `accepted` of
+   `.github/security-accept.json`. The line ends in a comma; leave that off the
+   last entry of the list.
+2. Fill in `reason`. An empty reason is refused.
+3. Keep or change `expires`, which is 90 days ahead. Dates are UTC. From the day
+   after it, the check is red again if the finding is still there.
+
+The entry can go into the same pull request that brings the finding in. The
+summary and the comment then list it under **Accept list changed**, so read that
+part before you merge. In a public repository the file is public. A CodeQL finding
+that is shown as a number only gets no line to copy: take rule and path from its
+alert under Security, Code scanning.
+
+**An acceptance has expired.** Decide again: fix the finding, or give the entry a
+new date.
+
+**Baseline changed.** The baseline holds findings from before scanning began. A
+new entry counts only when the finding is already there on the other side of the
+comparison; otherwise the check is red. Use the accept list for anything new.
+**A baseline is never renewed to make a run green.**
+
+**A secret.** Revoke it first, where it was issued. Then mark the incident
+resolved or ignored in the GitGuardian dashboard, re-run GitGuardian's check (the
+dashboard lists its check runs, each with a re-run action), and once that reports
+success, re-run the failed job: `gh run rerun <run> --failed`. Git history is not
+rewritten. A secret that GitHub refused at the push never got there; GitHub
+refuses them in public repositories only.
+
+**"pushed without a pull request, so not checked for secrets".** See
+[A push without a pull request](#a-push-without-a-pull-request).
+
+**A weekly run is red.** Something new became known about code that is already
+merged. Fix it or accept it through a pull request.
+
+**"could not read all of .github/workflows/... ".** With `code-rules: true`,
+Semgrep cannot parse an unquoted or double-quoted `${{ }}` in a `run:` line, and
+what it could not read is red although it may hold nothing. Pass the value through
+`env:` and use the variable in the script.
+
+**The result of `security-xcode` is missing**, or a scanner could not be
+downloaded. A `xcode-27` runner is not always there, and a download can fail:
+`gh run rerun <run> --failed`. The analyzer's result is kept for one day; after
+that re-run the whole run.
+
+## A push without a pull request
+
+GitGuardian gives a result for pull requests, not for commits pushed straight to a
+branch. Such a push is red with "pushed without a pull request, so not checked for
+secrets", also when it is harmless, after some five minutes of waiting. It passes
+only when GitGuardian has passed the pushed commit itself for all commits of the
+push, or each of them came through a merged pull request that it passed. Changes
+through a pull request have no extra step.
+
+To get a result, put the same commits through a temporary pull request, let
+GitGuardian check it, close it **without merging**, and re-run the failed jobs. In
+a clone of the repository:
+
+```bash
+R=shelterbelt/<repository>
+RUN=<id of the red run>      # the number in its address
+SHA=$(gh api "repos/$R/actions/runs/$RUN" --jq .head_sha)
+
+# Where the branch was before the push.
+SUITE=$(gh api "repos/$R/actions/runs/$RUN" --jq .check_suite_id)
+START=$(gh api "repos/$R/check-suites/$SUITE" --jq .before)
+
+# Two temporary branches: where the push started and where it ended.
+git fetch origin
+git push origin "$START:refs/heads/scan/base" "$SHA:refs/heads/scan/head"
+gh pr create -R "$R" --base scan/base --head scan/head \
+  --title "Secret check of a direct push" --body "Temporary. Do not merge."
+
+# Repeat until it says "completed success".
+gh api "repos/$R/commits/$SHA/check-runs?app_id=46505" \
+  --jq '.check_runs[] | "\(.status) \(.conclusion)"'
+
+gh pr close -R "$R" scan/head
+git push origin --delete scan/head scan/base
+gh run rerun "$RUN" --failed -R "$R"
+```
+
+- If GitGuardian reports a secret, the check stays red: revoke the secret first,
+  then close the incident as above and go through these steps again.
+- The temporary pull request also starts the repository's pull request workflows.
+  Cancel them to save minutes: `gh run list -R "$R" --branch scan/head`, then
+  `gh run cancel <id>`.
+- A push that created the branch (`START` is all zeros) or rewrote it
+  (a force-push) cannot be turned green this way. The next push is judged on its
+  own.
+
+## What is not covered
+
+**No scanner for the code:**
+
+- Objective-C has no CodeQL and no Semgrep. It gets Xcode's analyzer, where the
+  repository calls `xcode-analyze`, and mobsfscan's patterns.
+- Swift is checked for patterns only (mobsfscan, and in a private repository
+  Semgrep).
+- zsh and Lua are not checked.
+- Nor are shell fragments without `.sh` or an `sh`/`bash` first line, `*.bats`
+  files, and templates that are not Compose files.
+- Other files (binaries, fonts, styles and markup, Apple project files, settings
+  files) are not checked. Semgrep's rules may read some of them in a private
+  repository; they are not counted as examined.
+
+**Limits of the checks that exist:**
+
+- The rule for open SSH ports reads written values only: it does not follow
+  variables. A value in a Compose template that a variable fills in is not judged.
+- Vendored libraries without a manifest are not checked for known vulnerabilities.
+- Test-scope dependencies of a `pom.xml` are not read by Trivy.
+- Python requirements are read from files named `requirements*.txt`, or any
+  `.txt` file in a folder named `requirements`. Under another name they are
+  neither read nor reported.
+- Medium and low findings are listed and never turn the check red.
+- The weekly run covers code, dependencies and settings, not secrets. Those are
+  caught at the push (public repositories), on pull requests, on pushes without
+  one, and by the GitGuardian app, which watches every push and reports to its
+  dashboard.
+
+**What the change itself can still influence.** Read such changes with care:
+
+- The Xcode analyzer's result comes from the job that builds the change, so build
+  scripts of the change could falsify it. The owner accepted this. The report says
+  so and names the changed files that run during the build. The analyzer also
+  leaves out what the code hides from it, such as a part under
+  `#ifndef __clang_analyzer__`.
+- A change that edits the workflow, or a `pom.xml` whose plugins run while Maven
+  resolves, can switch off its own check.
+- A change to the accept list, to `exclude` in the workflow or to
+  `.github/zizmor.yml` changes what is judged. All are visible in the diff.
+
 ## Working on this repository
 
 ```bash
@@ -361,6 +902,16 @@ this repository, and `go-test` on a small module it makes, counted with
 `test-count`. Its own `ci-ok` does not use `./gate`, so that a broken gate cannot
 approve itself. `xcode-coverage` is tested with a stand-in for `xcrun`; a real
 run is proven by a caller before the tag moves.
+
+This repository scans itself. `ci.yml` has the jobs `codeql`, `security` and
+`security-comment`, and `security.yml` repeats the scans weekly. They name the
+actions by path, so a change is judged by its own version of them. The self-test
+in `smoke` and the owner's review guard that: `smoke` runs the real scanners on
+planted findings and fails when one is missed. A change to the comment script
+runs with the right to write comments, which is accepted because only the owner
+can push here and the token of a fork can only read. The packages of mobsfscan,
+in `security-scan/requirements/mobsfscan.txt`, are part of the dependency scan.
+`tests/test-security-rules.sh` needs docker.
 
 This repo shows no coverage figure, because it holds shell scripts and workflow
 actions, not application code.
