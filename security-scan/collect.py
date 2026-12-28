@@ -230,8 +230,7 @@ def declares_nothing(root, path):
                         or "dependencies" in (project.get("dynamic") or [])
                         or set(poetry) - {"python"})
         if is_requirements(path):
-            return all(not line.strip() or line.strip().startswith("#")
-                       for line in text.splitlines())
+            return not list(requirement_lines(text))
     except (ValueError, TypeError, AttributeError, ImportError):
         return False
     return False
@@ -293,9 +292,11 @@ def shown(text):
 
 
 def requirement_lines(text):
-    joined = text.replace("\\\r\n", "").replace("\\\n", "")
-    for line in joined.splitlines():
-        line = re.sub(r"(^|\s)#.*$", "", line).strip()
+    """The lines without comments. Continued lines are not joined: uv does not
+    continue a comment that ends in a backslash, and a line that is read on its
+    own is checked more strictly. uv drops a byte-order mark."""
+    for line in text.removeprefix("\ufeff").splitlines():
+        line = re.sub(r"(^|\s)#.*$", "", line).strip().rstrip("\\").strip()
         if line:
             yield line
 
@@ -311,9 +312,9 @@ def python_closure(root, tracked, path, seen):
     if text is None:
         raise ValueError(f"{shown(path)} cannot be read")
     found = [(path, text)]
+    if "${" in "".join(requirement_lines(text)):
+        raise ValueError(f"{shown(path)} uses a variable of the job, so it is not resolved")
     for line in requirement_lines(text):
-        if "${" in line:
-            raise ValueError(f"{shown(path)} uses a variable of the job, so it is not resolved")
         include = INCLUDE.match(line)
         if include:
             target = include.group(1)

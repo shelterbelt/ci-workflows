@@ -1276,6 +1276,18 @@ refused "and a short option for one" '-ihttps://example.invalid/simple' "where p
 refused "a variable of the job cannot be put into a requirement" 'a @ https://example.invalid/${TOKEN}' "variable"
 refused "an included file outside the repository is refused" '-r ../outside.txt' "not a tracked file"
 refused "so is an included address" '-c https://example.invalid/constraints.txt' "not a tracked file"
+# uv reads each of these as an option that names an index.
+refused "a byte-order mark cannot hide an option" $'\xef\xbb\xbf--index-url https://example.invalid/simple' "where packages come from"
+refused "nor can a comment that ends in a backslash" $'# note \\\n--index-url https://example.invalid/simple' "where packages come from"
+
+fresh
+python3 -c 'import sys; open(sys.argv[1], "wb").write("--index-url https://example.invalid/simple\nflask\n".encode("utf-16"))' \
+  "${REPO}/requirements.txt"
+commit utf16
+merged
+python_scan
+assert "a file that is not plain UTF-8 text is refused" error "requirements.txt cannot be read"
+assert "and is not resolved" not_called "uv pip compile"
 
 fresh
 write requirements.txt 'a @ https://example.invalid/a.whl'
