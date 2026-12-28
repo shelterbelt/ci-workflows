@@ -1016,7 +1016,11 @@ tool_scan shellcheck
 assert "shell scripts are found as the action shellcheck finds them" called "-- ./a.sh ./bin/tool ./old/z.sh"
 assert "no link, no zsh and no other script" not_called "./run.zsh"
 assert "their number is stated" is '.head.examined' '[{"path":"shell scripts","count":3,"unit":"files"}]'
-assert "with the image of the action shellcheck" called "$(sed -n "s/^image='\(.*\)'.*/\1/p" "${REPO_ROOT}/shellcheck/shellcheck.sh")"
+# Not every shared repo has the action shellcheck. Without it there is no second
+# pin that could differ.
+if [ -f "${REPO_ROOT}/shellcheck/shellcheck.sh" ]; then
+  assert "with the image of the action shellcheck" called "$(sed -n "s/^image='\(.*\)'.*/\1/p" "${REPO_ROOT}/shellcheck/shellcheck.sh")"
+fi
 assert "no settings file of the repository" called "--norc"
 assert "the report as JSON" called "-f json1"
 assert "without a network, on a copy it cannot write" test "$(grep -c -e '--network none.*/head:/src:ro.*koalaman' "${TMP}/run/calls")" -eq 1
