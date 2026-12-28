@@ -1133,6 +1133,12 @@ assert "a scheduled run has no base" is .base null
 
 section "python: what is resolved"
 
+# readable: security-report takes the result file in "result" as one.
+readable() {
+  python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import evaluate; evaluate.read_result(sys.argv[2])' \
+    "${REPO_ROOT}/security-report" "${result}" 2>/dev/null
+}
+
 # python_scan: a run with the Python version that a caller gives.
 python_scan() {
   PYTHON_VERSION="${PYTHON_VERSION-3.11}" scan
@@ -1167,6 +1173,7 @@ assert "requirements.txt with only >= is resolved, and examined shows the number
   examined requirements.txt '[2]'
 assert "requirements-dev.txt that includes it is resolved with it" examined requirements-dev.txt '[3]'
 assert "without errors" no_errors
+assert "security-report can read the result of resolved files" readable
 assert "files that are equal in head and base are resolved once" test "$(grep -c '^uv-read' "${TMP}/run/calls")" -eq 2
 assert "and used for both" is '[.base.examined[] | select(.path | startswith("requirements")) | .count]' '[3,2]'
 assert "no build script of a package is run" called "--no-build"
@@ -1531,10 +1538,10 @@ apple_repo() {
 apple_repo
 mobsf_scan
 assert "ERROR is high, WARNING is medium and INFO is low" is \
-  '[.head.findings[] | select(.path != "") | [.rule, .path, .severity, .line]]' \
+  '[.head.findings[] | select(.path != "(no file)") | [.rule, .path, .severity, .line]]' \
   '[["ios_error","App/Inspector.swift","high",2],["ios_warn","fixtures/Legacy.M","medium",1],["ios_info","spec/Bridge.mm","low",1]]'
 assert "a finding without a file uses the rule and an empty path as its key" is \
-  '[.head.findings[] | select(.path == "") | [.rule, .key, .severity, .line]]' '[["ios_missing","ios_missing|","low",0]]'
+  '[.head.findings[] | select(.path == "(no file)") | [.rule, .key, .severity, .line]]' '[["ios_missing","ios_missing|","low",0]]'
 assert "the count is the number of tracked files that were passed to it" files_read 3
 assert "without errors, so a path that mobsfscan would skip by its name is read too" no_errors
 assert "it gets copies under plain names, and .mm as .m" test \
@@ -1547,19 +1554,20 @@ assert "once for both sides" test "$(grep -c '^pip ' "${TMP}/run/calls")" -eq 1
 assert "Semgrep inside it sends no metrics" called "mobsfscan-env SEMGREP_SEND_METRICS=off"
 assert "no file of the repository changes" test -z "$(in_repo status --porcelain)"
 assert "the report says what it covers" is .covers '"Objective-C and Swift patterns"'
+assert "security-report can read the result, also with a finding that has no file" readable
 
 fresh
 write App/a.swift $'ERRORPATTERN // mobsf-ignore: ios_error\nWARNPATTERN // NoSemgrep\nINFOPATTERN // nosem: x'
 merged
 mobsf_scan
 assert "a comment of the change cannot switch a finding off" is \
-  '[.head.findings[] | select(.path != "") | .rule]' '["ios_error","ios_warn","ios_info"]'
+  '[.head.findings[] | select(.path != "(no file)") | .rule]' '["ios_error","ios_warn","ios_info"]'
 
 fresh
 write App/a.swift $'SECRETPATTERN'
 merged
 mobsf_scan
-assert "the secret rule is left out" is '[.head.findings[] | select(.path != "") | .rule]' '[]'
+assert "the secret rule is left out" is '[.head.findings[] | select(.path != "(no file)") | .rule]' '[]'
 
 section "objective-c and swift: what the base has"
 
@@ -1569,7 +1577,7 @@ commit apple
 changed_repo App/a.swift $'// moved\n// down\nERRORPATTERN\nWARNPATTERN'
 mobsf_scan
 assert "a finding on a moved line is the same in head and base, a new one is not" is \
-  '([.base.findings[].key] | sort) as $old | [.head.findings[] | select(.path != "" and (.key as $k | $old | index($k) | not)) | .rule]' \
+  '([.base.findings[].key] | sort) as $old | [.head.findings[] | select(.path != "(no file)" and (.key as $k | $old | index($k) | not)) | .rule]' \
   '["ios_warn"]'
 
 fresh
@@ -1594,7 +1602,7 @@ mobsf_scan
 assert "the word of a #Preview or #Playground macro that cannot be parsed is no error" no_errors
 assert "and the report says that it was left out" is '.excluded' \
   '["the first words of 3 #Preview or #Playground macros, which cannot be parsed; the code in them is read"]'
-assert "the rest of the file is read" is '[.head.findings[] | select(.path != "") | .rule]' '["ios_error"]'
+assert "the rest of the file is read" is '[.head.findings[] | select(.path != "(no file)") | .rule]' '["ios_error"]'
 
 one_file '#Preview { WIDE }'
 mobsf_scan
