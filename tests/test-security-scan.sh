@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Runs security-scan/scan.sh and collect.py on repositories made here, with
-# stand-ins for curl, sha256sum, sleep, docker and Trivy.
+# stand-ins for curl, sha256sum, sleep, docker, Trivy, uv, mvn and gh.
 # Written for bash 3.2 and later. Needs git, jq and python3.
 # TEST_FORMAT=tap prints TAP instead of the ticked list.
 set -uo pipefail
@@ -9,6 +9,7 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SCRIPT="${REPO_ROOT}/security-scan/scan.sh"
 ACTION="${REPO_ROOT}/security-scan/action.yml"
 SHA256=c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
+UV_SHA256=5ef099434875a9c9178db4c6d058b829f9b0619aaf9258ee38dec848acc216b9
 
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/test-security-scan.XXXXXX")" || exit 1
 trap 'rm -rf "${TMP}"' EXIT
@@ -80,6 +81,7 @@ case "${url}" in
     [ -z "${RULES_FAIL:-}" ] || exit 22
     printf 'rules:\n- id: fetched\n' >"${out}"
     ;;
+  https://github.com/astral-sh/uv/*) tar -czf "${out}" -C "${RELEASE}" uv-x86_64-unknown-linux-gnu ;;
   *) tar -czf "${out}" -C "${RELEASE}" trivy ;;
 esac
 EOF
@@ -146,7 +148,71 @@ exit "${!status_name:-0}"
 EOF
 cat >"${TMP}/bin/sha256sum" <<'EOF'
 #!/usr/bin/env bash
-echo "${SUM}  $1"
+case "${1##*/}" in
+  uv*) echo "${UVSUM}  $1" ;;
+  *) echo "${SUM}  $1" ;;
+esac
+EOF
+
+# The uv inside the stand-in release. It writes one "name==1.0" per line of the
+# file and of the files that it includes. A file that says "unresolvable" cannot
+# be resolved.
+mkdir "${TMP}/release/uv-x86_64-unknown-linux-gnu"
+cat >"${TMP}/release/uv-x86_64-unknown-linux-gnu/uv" <<'EOF'
+#!/usr/bin/env bash
+echo "uv $*" >>"${CALLS}"
+out=''
+file=''
+previous=''
+for argument in "$@"; do
+  [ "${previous}" != -o ] || out="${argument}"
+  previous="${argument}"
+  file="${argument}"
+done
+echo "uv-read $(basename "${PWD}") ${file#./}" >>"${CALLS}"
+! grep -q unresolvable "${file}" || { echo '::error::no solution found' >&2; exit 1; }
+resolve() {
+  local line
+  while IFS= read -r line || [ -n "${line}" ]; do
+    case "${line}" in
+      '' | '#'*) ;;
+      '-r '*) resolve "$(dirname "$1")/${line#-r }" ;;
+      *' @ '*) echo "${line}" ;;
+      *) echo "$(printf '%s' "${line}" | sed -E 's/[^A-Za-z0-9._-].*//')==1.0" ;;
+    esac
+  done <"$1"
+}
+mkdir -p "$(dirname "${out}")"
+resolve "${file}" >"${out}"
+EOF
+
+# Maven. It puts a POM file, a JAR file and Maven's own note into the local
+# repository that it is given.
+cat >"${TMP}/bin/mvn" <<'EOF'
+#!/usr/bin/env bash
+echo "mvn $*" >>"${CALLS}"
+side="$(basename "${PWD}")"
+echo "mvn-side ${side}" >>"${CALLS}"
+[ "${side}" != "${MVN_FAILS_ON:-}" ] || { echo '::error::BUILD FAILURE'; exit 1; }
+for argument in "$@"; do
+  case "${argument}" in -Dmaven.repo.local=*) repo="${argument#*=}" ;; esac
+done
+folder="${repo}/org/example/of-${side}/1.0"
+mkdir -p "${folder}"
+echo "<project>${side}</project>" >"${folder}/of-${side}-1.0.pom"
+echo jar >"${folder}/of-${side}-1.0.jar"
+echo note >"${folder}/_remote.repositories"
+EOF
+
+# GitHub, for the file of another job.
+cat >"${TMP}/bin/gh" <<'EOF'
+#!/usr/bin/env bash
+echo "gh $* token=${GH_TOKEN:-none}" >>"${CALLS}"
+case "$*" in
+  *"/artifacts?name="*) cat "${REPORTS}/artifacts.json" ;;
+  *"/zip") cat "${REPORTS}/artifact.zip" ;;
+  *) exit 1 ;;
+esac
 EOF
 
 printf '#!/usr/bin/env bash\nexit 0\n' >"${TMP}/bin/sleep"
@@ -161,16 +227,52 @@ if [ "$1" = image ]; then
   exit
 fi
 [ -z "${TRIVY_FAILS:-}" ] || exit 1
+variables=''
 while [ $# -gt 0 ]; do
   [ "$1" = --output ] && out="$2"
+  [ "$1" = --tf-vars ] && variables="$2"
   shift
 done
 side="$(basename "${PWD}")"
+echo "trivy-home ${side} ${HOME}" >>"${CALLS}"
+[ -z "${variables}" ] || cp "${variables}" "${SEEN}/tfvars-${side}.json"
 mkdir -p "${SEEN}/${side}"
 cp -R . "${SEEN}/${side}/"
-cp "${REPORTS}/${side}.json" "${out}"
+case "${side}" in
+  # The resolved Python requirements: every line is a package, and one whose
+  # name starts with "vuln" has a finding.
+  python-*)
+    [ "${side}" != "${TRIVY_FAILS_ON:-}" ] || exit 1
+    python3 -I "${RELEASE}/pip-report.py" "${out}"
+    ;;
+  *) cp "${REPORTS}/${side}.json" "${out}" ;;
+esac
 EOF
-chmod +x "${TMP}/bin/"* "${TMP}/release/trivy"
+cat >"${TMP}/release/pip-report.py" <<'EOF'
+import json
+import os
+import sys
+
+results = []
+for folder, _, files in sorted(os.walk('.')):
+    if 'requirements.txt' not in files:
+        continue
+    path = os.path.relpath(os.path.join(folder, 'requirements.txt'))
+    packages, found = [], []
+    with open(path) as handle:
+        for number, line in enumerate(handle, 1):
+            name, _, version = line.strip().partition('==')
+            packages.append({'ID': name + '@' + version, 'Name': name,
+                             'Locations': [{'StartLine': number}]})
+            if name.startswith('vuln'):
+                found.append({'VulnerabilityID': 'CVE-' + name, 'PkgName': name,
+                              'PkgID': name + '@' + version, 'Severity': 'HIGH', 'Title': 'T'})
+    results.append({'Target': path, 'Class': 'lang-pkgs', 'Type': 'pip', 'Packages': packages,
+                    'Vulnerabilities': found})
+with open(sys.argv[1], 'w') as handle:
+    json.dump({'SchemaVersion': 2, 'Results': results}, handle)
+EOF
+chmod +x "${TMP}/bin/"* "${TMP}/release/trivy" "${TMP}/release/uv-x86_64-unknown-linux-gnu/uv"
 
 # --- fixtures -------------------------------------------------------------
 
@@ -268,6 +370,9 @@ scan() {
         EVENT="${EVENT:-pull_request}" REF_TYPE="${REF_TYPE:-branch}" \
         BEFORE="${BEFORE:-}" PR_HEAD_SHA="${PR_HEAD_SHA-${head_of_pr:-}}" \
         CODE_RULES="${CODE_RULES-false}" EXCLUDE="${EXCLUDE:-}" \
+        ONLY="${ONLY:-}" PYTHON_VERSION="${PYTHON_VERSION:-}" TFVARS="${TFVARS:-}" \
+        MAVEN_PACKAGES="${MAVEN_PACKAGES:-}" MAVEN_FILES_HOME="${MAVEN_FILES_HOME:-}" \
+        MAVEN_FILES_ERROR="${MAVEN_FILES_ERROR:-}" UVSUM="${UVSUM:-${UV_SHA256}}" \
         GITHUB_REPOSITORY="${GITHUB_REPOSITORY_OF_TEST-example-owner/app}" \
         bash "${SCRIPT}" >"${TMP}/run/log" 2>&1
   )
@@ -919,11 +1024,388 @@ tool_scan zizmor
 EVENT=schedule tool_scan zizmor
 assert "a scheduled run has no base" is .base null
 
+# --- Python requirements --------------------------------------------------
+
+section "python: what is resolved"
+
+# python_scan: a run with the Python version that a caller gives.
+python_scan() {
+  PYTHON_VERSION="${PYTHON_VERSION-3.11}" scan
+}
+
+examined() {
+  is "[.head.examined[] | select(.path == \"$1\") | .count]" "$2"
+}
+
+# A change to the application only; the requirements are the same in both.
+python_repo() {
+  fresh
+  write requirements.txt $'# runtime\nflask>=3\nhttpx>=0.27'
+  write requirements-dev.txt $'-r requirements.txt\npytest>=9'
+  commit requirements
+  merged
+}
+
+# changed_repo FILE CONTENT: the change writes FILE anew.
+changed_repo() {
+  in_repo checkout -q -b change
+  write "$1" "$2"
+  commit more
+  head_of_pr="$(in_repo rev-parse HEAD)"
+  in_repo checkout -q main
+  in_repo merge -q --no-ff change -m merge
+}
+
+python_repo
+python_scan
+assert "requirements.txt with only >= is resolved, and examined shows the number under its path" \
+  examined requirements.txt '[2]'
+assert "requirements-dev.txt that includes it is resolved with it" examined requirements-dev.txt '[3]'
+assert "without errors" no_errors
+assert "files that are equal in head and base are resolved once" test "$(grep -c '^uv-read' "${TMP}/run/calls")" -eq 2
+assert "and used for both" is '[.base.examined[] | select(.path | startswith("requirements")) | .count]' '[3,2]'
+assert "no build script of a package is run" called "--no-build"
+assert "no settings file of the change takes part" called "--no-config"
+assert "no other Python is downloaded" called "--no-python-downloads"
+assert "for the Python version of the caller" called "--python-version 3.11"
+assert "on Linux" called "--python-platform x86_64-unknown-linux-gnu"
+assert "with a cache of this run" called "--cache-dir ${TMP}/run/temp/security-scan."
+assert "uv is version 0.14.0" called "https://github.com/astral-sh/uv/releases/download/0.14.0/uv-x86_64-unknown-linux-gnu.tar.gz"
+assert "no file of the repository changes" test -z "$(in_repo status --porcelain)"
+
+fresh
+write requirements.txt 'flask>=3'
+merged
+python_scan
+assert "a file that is new with the change is resolved for the head only" test "$(grep -c '^uv-read' "${TMP}/run/calls")" -eq 1
+
+fresh
+write requirements.txt 'flask>=3'
+commit requirements
+changed_repo requirements.txt $'flask>=3\nvuln-new>=1'
+python_scan
+assert "the base is resolved with its own files" called "uv-read base requirements.txt"
+assert "so a package that the change adds is not in the base" is \
+  '[(.head.findings | length), (.base.findings | length)]' '[1,0]'
+
+fresh
+write requirements.txt 'flask>=3'
+write requirements-dev.txt '-r requirements.txt'
+commit requirements
+changed_repo requirements.txt 'flask>=4'
+python_scan
+assert "a file whose included file changed is resolved again for the base" called "uv-read base requirements-dev.txt"
+
+fresh
+write requirements.txt $'vuln-old==1.0\nflask>=3'
+commit requirements
+merged
+report head '.Results += [{"Target": "requirements.txt", "Class": "lang-pkgs", "Type": "pip",
+  "Packages": [{"ID": "vuln-old@1.0", "Name": "vuln-old", "Locations": [{"StartLine": 1}]}],
+  "Vulnerabilities": [{"VulnerabilityID": "CVE-vuln-old", "PkgName": "vuln-old", "PkgID": "vuln-old@1.0", "Severity": "HIGH"}]}]'
+python_scan
+assert "a finding of a resolved file is listed once, under the path of the original file" is \
+  '[.head.findings[] | select(.rule == "CVE-vuln-old") | [.key, .path, .count, .line]]' \
+  '[["requirements.txt|vuln-old|CVE-vuln-old","requirements.txt",1,0]]'
+assert "and the packages of that file are not counted twice" examined requirements.txt '[2]'
+
+fresh
+write requirements.txt '# nothing'
+merged
+python_scan
+assert "a file that declares nothing is not resolved" not_called "uv pip compile"
+assert "and is listed with no packages" examined requirements.txt '[0]'
+
+section "python: what cannot be resolved"
+
+python_repo
+PYTHON_VERSION='' python_scan
+assert "python-version missing while such files exist is an error" error "python-version is not given"
+assert "that names them" error "requirements-dev.txt"
+
+fresh
+merged
+PYTHON_VERSION='' python_scan
+assert "without such files no version is asked for" no_errors
+
+for value in 3 '3.11;x' latest; do
+  python_repo
+  PYTHON_VERSION="${value}" python_scan
+  assert "python-version \"${value}\" is refused" test "${status}" -ne 0
+done
+
+fresh
+write requirements.txt 'unresolvable>=1'
+merged
+python_scan
+assert "a resolution that fails is an error naming the file" error "requirements.txt could not be resolved"
+assert "and what uv says is not read as a runner command" logged "::stop-commands::"
+
+fresh
+write requirements.txt 'flask>=3'
+merged
+UVSUM=0000 python_scan
+assert "uv with a wrong checksum is not run" not_called "uv pip compile"
+assert "and that is an error" error "uv does not have the expected checksum"
+
+# refused DESCRIPTION LINE WORD
+refused() {
+  fresh
+  write requirements.txt "$2"$'\nflask>=3'
+  merged
+  python_scan
+  assert "$1" error "$3"
+  assert "and is not resolved" not_called "uv pip compile"
+}
+
+refused "a file that names its own package index is refused" '--index-url https://example.invalid/simple' "where packages come from"
+refused "so is a further index" '--extra-index-url=https://example.invalid/simple' "where packages come from"
+refused "and a short option for one" '-ihttps://example.invalid/simple' "where packages come from"
+refused "a variable of the job cannot be put into a requirement" 'a @ https://example.invalid/${TOKEN}' "variable"
+refused "an included file outside the repository is refused" '-r ../outside.txt' "not a tracked file"
+refused "so is an included address" '-c https://example.invalid/constraints.txt' "not a tracked file"
+
+fresh
+write requirements.txt 'a @ https://example.invalid/a.whl'
+merged
+python_scan
+assert "a package that is named by its address cannot be checked and is an error" error "by an address"
+
+# --- Maven ----------------------------------------------------------------
+
+section "maven: the job that resolves"
+
+pom() {
+  printf '<project><dependencies><dependency><artifactId>%s</artifactId></dependency></dependencies></project>' "$1"
+}
+
+# maven_job: the run of the job that only resolves.
+maven_job() {
+  ONLY=maven-packages CODE_RULES='' scan
+  files="$(sed -n 's/^maven-files=//p' "${TMP}/run/output")"
+}
+
+fresh
+write engine/pom.xml "$(pom a)"
+write tools/pom.xml "$(pom b)"
+commit poms
+merged
+maven_job
+assert "only maven-packages: ends well without the input code-rules" test "${status}" -eq 0
+assert "every tracked pom.xml of the head is resolved" test "$(grep -c '^mvn-side head' "${TMP}/run/calls")" -eq 2
+assert "with dependency:resolve" called "dependency:resolve"
+assert "pom.xml files that are equal in the base are not resolved again" not_called "mvn-side base"
+assert "only POM files are handed over" test "$(cd "${files}" && find . -type f)" = ./org/example/of-head/1.0/of-head-1.0.pom
+assert "nothing is scanned" test -z "$(grep -E '^(trivy|docker)' "${TMP}/run/calls")"
+assert "and no result is written" test -z "$(grep '^results=' "${TMP}/run/output")"
+
+fresh
+write engine/pom.xml "$(pom a)"
+commit poms
+changed_repo engine/pom.xml "$(pom b)"
+maven_job
+assert "a pom.xml that differs is resolved for the base too" called "mvn-side base"
+assert "into the same new local repository" test "$(grep -o 'maven.repo.local=[^ ]*' "${TMP}/run/calls" | sort -u | wc -l | tr -d ' ')" = 1
+assert "and both are handed over" test "$(cd "${files}" && find . -type f | wc -l | tr -d ' ')" = 2
+
+fresh
+write engine/pom.xml "$(pom a)"
+merged
+MVN_FAILS_ON=head maven_job
+assert "when Maven fails, the step fails" test "${status}" -ne 0
+assert "and hands nothing over" test -z "${files}"
+assert "what Maven says is not read as a runner command" logged "::stop-commands::"
+
+fresh
+merged
+maven_job
+assert "without a tracked pom.xml the step fails" test "${status}" -ne 0
+
+fresh
+merged
+ONLY=other scan
+assert "another value of only is refused" test "${status}" -ne 0
+
+section "maven: the job with the verdict"
+
+# zip_of NAME...: an artifact of these files, and the digest of it.
+zip_of() {
+  python3 -I -c '
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1], "w") as archive:
+    for name in sys.argv[2:]:
+        archive.writestr(name, "<project/>")' "${TMP}/run/reports/artifact.zip" "$@"
+  digest="$(python3 -I -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "${TMP}/run/reports/artifact.zip")"
+  echo '{"artifacts": [{"id": 7, "name": "security-maven", "expired": false}]}' >"${TMP}/run/reports/artifacts.json"
+}
+
+# fetch [NAME] [DIGEST]: the step that gets the files, and its two outputs.
+fetch() {
+  : >"${TMP}/run/fetched"
+  env PATH="${TMP}/bin:${PATH}" CALLS="${TMP}/run/calls" REPORTS="${TMP}/run/reports" \
+    RUNNER_TEMP="${TMP}/run/temp" GITHUB_OUTPUT="${TMP}/run/fetched" GITHUB_REPOSITORY=example-owner/app \
+    GITHUB_RUN_ID=1 GH_TOKEN=the-token NAME="${1:-security-maven}" \
+    NEEDS="{\"maven-packages\":{\"result\":\"success\",\"outputs\":{\"security-maven\":\"${2:-${digest}}\"}}}" \
+    bash "${REPO_ROOT}/security-scan/maven-files.sh" >"${TMP}/run/fetch-log" 2>&1
+  fetch_status=$?
+  home="$(sed -n 's/^home=//p' "${TMP}/run/fetched")"
+  why="$(sed -n 's/^error=//p' "${TMP}/run/fetched")"
+}
+
+maven_scan() {
+  MAVEN_PACKAGES=security-maven MAVEN_FILES_HOME="${home}" MAVEN_FILES_ERROR="${why}" scan
+}
+
+POMS='{"Target": "engine/pom.xml", "Class": "lang-pkgs", "Type": "pom",
+  "Packages": [{"ID": "g:a:1", "Name": "g:a"}, {"ID": "g:b:1", "Name": "g:b"}],
+  "Vulnerabilities": [{"VulnerabilityID": "CVE-9", "PkgName": "g:a", "PkgID": "g:a:1", "Severity": "HIGH"}]}'
+
+pom_repo() {
+  fresh
+  write engine/pom.xml "$(pom a)"
+  commit poms
+  merged
+  report head ".Results += [${POMS}]"
+  report base ".Results += [${POMS}]"
+  zip_of org/example/a/1.0/a-1.0.pom
+  fetch
+}
+
+pom_repo
+assert "the files are fetched and checked by digest" test "${fetch_status}" -eq 0 -a -n "${home}" -a -z "${why}"
+assert "with the token of the job" called "token=the-token"
+assert "they are put where Maven keeps them" test -f "${home}/.m2/repository/org/example/a/1.0/a-1.0.pom"
+maven_scan
+assert "Trivy reads them from a home folder of its own" called "trivy-home head ${home}"
+assert "for the base too" called "trivy-home base ${home}"
+assert "and asks no server" test "$(grep -c '^trivy fs' "${TMP}/run/calls")" -eq "$(grep '^trivy fs' "${TMP}/run/calls" | grep -c -e '--offline-scan')"
+assert "the packages are examined" examined engine/pom.xml '[2]'
+assert "without errors" no_errors
+assert "with equal pom.xml files the findings of the head are those of the base" \
+  is '([.head.findings[].key] == [.base.findings[].key]) and (.head.findings | length) == 1' true
+
+pom_repo
+fetch security-maven "$(printf '0%.0s' {1..64})"
+assert "a digest that differs gives no files" test "${fetch_status}" -eq 0 -a -z "${home}" -a -n "${why}"
+maven_scan
+assert "and is an error of the scanner" error "does not have the digest"
+
+pom_repo
+echo '{"artifacts": []}' >"${TMP}/run/reports/artifacts.json"
+fetch
+maven_scan
+assert "a missing artifact is an error" error "there is no artifact security-maven"
+
+pom_repo
+zip_of org/example/a/1.0/a-1.0.pom org/example/a/1.0/a-1.0.jar
+fetch
+assert "something other than a POM file in it gives no files" test -z "${home}"
+maven_scan
+assert "and is an error" error "other than a POM file"
+
+pom_repo
+fetch security-xcode
+assert "no other artifact is taken for the Maven files" test -z "${home}" -a -n "${why}"
+
+pom_repo
+MAVEN_PACKAGES=security-maven scan
+assert "files that were not fetched are an error" error "Maven files were not fetched"
+
+fresh
+write engine/pom.xml "$(pom a)"
+merged
+report head ".Results += [${POMS}]"
+scan
+assert "a tracked pom.xml without the input maven-packages is an error naming the file" \
+  error "engine/pom.xml is tracked and the input maven-packages is not given"
+
+fresh
+write engine/pom.xml '<project><m:dependencies><m:dependency/></m:dependencies></project>'
+merged
+MAVEN_PACKAGES=security-maven MAVEN_FILES_HOME="${TMP}/run" scan
+assert "a pom.xml with a dependency written in another way is not taken as empty" error "engine/pom.xml"
+
+# --- Terraform variables --------------------------------------------------
+
+section "terraform variables"
+
+VARS=.github/security-scan-variables.json
+
+variables_repo() {
+  fresh
+  write infra/main.tf 'locals {}'
+  write "${VARS}" '{"bucket_name": "made-up", "count": 1}'
+  commit infra
+  changed_repo "${VARS}" '{"bucket_name": "of-the-change"}'
+  report head ".Results += [$(config infra terraform)]"
+  report base ".Results += [$(config infra terraform)]"
+}
+
+given() {
+  [ "$(jq -c . "${TMP}/run/seen/tfvars-$1.json" 2>/dev/null)" = "$2" ]
+}
+
+variables_repo
+printf '{"bucket_name": "of-the-working-folder"}\n' >"${REPO}/${VARS}"
+TFVARS="${VARS}" scan
+assert "the JSON file of the scanned commit is passed to Trivy" given head '{"bucket_name":"of-the-change"}'
+assert "the file of the change is used for the base too" given base '{"bucket_name":"of-the-change"}'
+assert "without errors" no_errors
+assert "and the report says so" is .covers "\"dependencies and configuration, Terraform with the variables of ${VARS}\""
+
+# bad DESCRIPTION PATH CONTENT WORD: a settings file that is not used.
+bad() {
+  variables_repo
+  if [ -n "$3" ]; then
+    write "$2" "$3"
+    commit bad
+  fi
+  EVENT=push TFVARS="$2" scan
+  assert "$1" error "$4"
+  assert "and Trivy does not get it" not_called "--tf-vars"
+}
+
+bad "a path that git does not track is an error" other.json '' "not a tracked file"
+bad "a path that leads outside is an error" ../x.json '' "not a tracked file"
+bad "a name that does not end in .json is an error" vars.tfvars 'a = 1' "does not end in .json"
+bad "a key that looks like a secret is an error" v.json '{"db_password": "x"}' "looks like a secret"
+bad "also a nested one" v.json '{"a": [{"API_KEY": "x"}]}' "looks like a secret"
+bad "also a token" v.json '{"cloud-token": "x"}' "looks like a secret"
+bad "a file that is not JSON is an error" v.json 'no' "cannot be read"
+
+variables_repo
+write v.json '{"key_pair_name": "made-up", "ssh_cidrs": [], "static_ip_name": "x"}'
+commit names
+EVENT=push TFVARS=v.json scan
+assert "names of keys and addresses are no secrets" no_errors
+
 # --- the action -----------------------------------------------------------
 
 section "the action"
 
-assert "no step uploads anything" test -z "$(grep -F 'upload-artifact' "${ACTION}")"
+# step ID: the lines of one step of the action.
+step() {
+  awk -v id="$1" '
+    function keep() { if (index(block, "id: " id "\n")) printf "%s", block }
+    /^    - / { keep(); block = "" }
+    /^    - / || block != "" { block = block $0 "\n" }
+    END { keep() }' "${ACTION}"
+}
+
+in_step() {
+  step "$1" | grep -q -F -- "$2"
+}
+
+assert "no scan result is uploaded: the only upload is of the Maven files" test \
+  "$(grep -c -F 'uses: actions/upload-artifact@' "${ACTION}")" -eq 1
+assert "it is security-maven" in_step upload "name: security-maven"
+assert "and happens only in the run for the Maven packages" in_step upload "if: inputs.only == 'maven-packages'"
+assert "its digest is the output digest" grep -q -F 'value: ${{ steps.upload.outputs.artifact-digest }}' "${ACTION}"
+assert "the token is given to one step" test "$(grep -c -F 'GH_TOKEN' "${ACTION}")" -eq 1
+assert "the one that fetches the files" in_step maven 'GH_TOKEN: ${{ inputs.github-token }}'
+assert "not the one that runs the scanners" test -z "$(step scan | grep -i token)"
+assert "every new input reaches a script through env" test \
+  "$(grep -c -E '(ONLY|PYTHON_VERSION|TFVARS|MAVEN_PACKAGES): \$\{\{ inputs\.(only|python-version|tfvars|maven-packages) \}\}' "${ACTION}")" -eq 4
 assert "code-rules has no default" test -z "$(sed -n '/^  code-rules:/,/^  exclude:/p' "${ACTION}" | grep -E '^ *default:')"
 assert "the inputs reach the script through env" test "$(grep -c -E 'CODE_RULES: \$\{\{ inputs.code-rules \}\}|EXCLUDE: \$\{\{ inputs.exclude \}\}' "${ACTION}")" -eq 2
 # shellcheck disable=SC2016 # the text is looked for as it is written
