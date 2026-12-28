@@ -138,7 +138,7 @@ none() {
   exit 1
 }
 broken() {
-  [ ! -f "$1.fails" ] || { echo "gh: Server Error (HTTP 500)" >&2; exit 1; }
+  [ ! -f "$1.fails" ] || { echo "gh: Server Error $(cat "$1.fails") (HTTP 500)" >&2; exit 1; }
 }
 case "${path}" in
   */code-scanning/*)
@@ -164,6 +164,7 @@ case "${path}" in
         ;;
       alerts/*)
         file="${API}/scanning/alert/${name#alerts/}.json"
+        broken "${file%.json}"
         [ -f "${file}" ] || missing
         answer <"${file}"
         exit
@@ -171,6 +172,7 @@ case "${path}" in
       analyses/*)
         [[ "${headers}" == *"Accept: application/sarif+json"* ]] || missing
         file="${API}/scanning/sarif/${name#analyses/}.json"
+        broken "${file%.json}"
         [ -f "${file}" ] || missing
         answer <"${file}"
         exit
@@ -419,6 +421,24 @@ direct() {
   pulls "${M}"
 }
 
+# fingerprinted: GitHub's SARIF of an analysis names every alert of its ref with
+# a fingerprint. An alert of the run for which a test writes no result of its own
+# gets one, in the analysis 11.
+fingerprinted() {
+  local ref="${REF-refs/pull/7/merge}" sarif="${API}/scanning/sarif/11.json" file
+  for file in "${API}/scanning/alerts/${ref//\//_}".*.json; do
+    [ -f "${file}" ] && [ -f "${sarif}" ] || continue
+    jq --slurpfile alerts "${file}" '
+      ([.runs[].results[].properties."github/alertNumber"]) as $have
+      | .runs[0].results += [$alerts[0][] | select(.number as $n | $have | index([$n]) | not)
+          | {ruleId: .rule.id,
+             locations: [{physicalLocation: {artifactLocation: {uri: .most_recent_instance.location.path}}}],
+             partialFingerprints: {primaryLocationLineHash: "own\(.number):1"},
+             properties: {"github/alertNumber": .number}}]' "${sarif}" >"${sarif}.new" &&
+      mv "${sarif}.new" "${sarif}"
+  done
+}
+
 # report: one run of the script. EVENT, NAMES, NEEDS and the like override the
 # pull request defaults.
 report() {
@@ -426,6 +446,7 @@ report() {
   : >"${TMP}/run/output"
   rm -f "${TEXT}"
   mkdir -p "${TMP}/run/checkout"
+  [ -z "${LANGUAGES-}" ] || fingerprinted
   log="$(
     cd "${TMP}/run/checkout" &&
     env PATH="${TMP}/bin:${PATH}" CALLS="${TMP}/run/calls" API="${API}" \
@@ -1679,7 +1700,7 @@ analyses "${MAIN_REF}" "$(analysis 90 "${JS}" "${B}")"
 alerts "${MAIN_REF}" open "$(alert 1 high error)"
 results_in 90 "$(found 1 '')"
 scanned
-assert "without a fingerprint only the number counts" red_with "${RULE}"
+assert "without a fingerprint only the number counts" red_with "CodeQL alert 6"
 
 other_number abc:1
 analyses "${MAIN_REF}" "$(analysis 90 "${JS}" "${B}")"
@@ -1726,7 +1747,7 @@ assert "as existing" codeql_row 0 0 1
 main_run
 rm "${API}/scanning/sarif/80.json"
 REF=refs/heads/main LANGUAGES="${JS}" schedule
-assert "when what a number stands for cannot be read, the alert counts as new" red_with "${RULE}"
+assert "when what a number stands for cannot be read, the alert counts as new" red_with "CodeQL alert 7"
 
 # A number that the change adds, for a finding that the base has under another.
 codeql
@@ -1878,6 +1899,274 @@ fresh
 report
 assert "without codeql-languages code scanning is not asked" not_called "code-scanning"
 assert "and there is no row for it" no_summary "codeql:"
+
+# --- CodeQL findings that are not new ------------------------------------
+
+section "CodeQL: a finding that is not new is a number only"
+
+# The report of a public repository is for anyone, and GitHub shows code scanning
+# results only to people with write access.
+KEPT_RULE=js/made-up-kept
+KEPT_PATH=lib/made-up-kept.ts
+KEPT_WORDS='Made-up words of the kept rule'
+KEPT_LINE=8675309
+
+# kept NUMBER [STATE]: an alert whose rule, path, line and title are nowhere else.
+kept() {
+  alert "$1" high error "${KEPT_PATH}" "${JS}" "${2:-open}" |
+    jq -c --arg r "${KEPT_RULE}" --arg t "${KEPT_WORDS}" --argjson l "${KEPT_LINE}" \
+      '.rule.id = $r | .rule.description = $t | .most_recent_instance.location.start_line = $l'
+}
+kept_entry() {
+  entry "${KEPT_RULE}" "${KEPT_PATH}" "made-up-kept: ${KEPT_WORDS}" "${1:-2027-01-31}"
+}
+# kept_out: nothing of that alert is in the summary, the comment, the log or what
+# is uploaded. "made-up-kept" is part of its rule id and of its path.
+kept_out() {
+  local candidate words
+  candidate="$(sed -n 's/^candidate=//p' "${TMP}/run/output")"
+  test -s "${TMP}/run/summary" || return 1
+  for words in made-up-kept "${KEPT_WORDS}" "${KEPT_LINE}"; do
+    ! grep -q -F -- "${words}" <<<"${log}" || return 1
+    ! grep -q -F -- "${words}" "${TMP}/run/summary" || return 1
+    [ ! -f "${TEXT}" ] || ! grep -q -F -- "${words}" "${TEXT}" || return 1
+    [ ! -f "${candidate}" ] || ! grep -q -F -- "${words}" "${candidate}" || return 1
+  done
+}
+# numbered N...: the summary and the log name these alerts by number.
+numbered() {
+  local n
+  for n in "$@"; do
+    grep -q -E "CodeQL.*alert ${n}([^0-9]|\$)" "${TMP}/run/summary" || return 1
+    grep -q -E "codeql alert ${n}([^0-9]|\$)" <<<"${log}" || return 1
+  done
+}
+
+codeql
+alerts "${PR_REF}" open "$(kept 1)"
+numbers "${M}" '[1]'
+numbers "${B}" '[1]'
+scanned
+assert "baselined: green" green
+assert "baselined: counted as existing" codeql_row 0 0 1
+assert "baselined: no rule, file, line or words of it anywhere" kept_out
+assert "baselined: named by its number" numbered 1
+assert "baselined: the comment names it by number" commented "alert 1"
+assert "baselined: the title of the section counts it" summary "### Existing (1)"
+assert "baselined: the section does not say there is none" \
+  test -z "$(sed -n '/^### Existing/,/^### [A-Z]/p' "${TMP}/run/summary" | grep -x 'None.')"
+assert "baselined: the reader is told where to look" summary "Security, Code scanning"
+
+codeql
+analyses "${MAIN_REF}" "$(analysis 90 "${JS}" "${B}")"
+alerts "${PR_REF}" open "$(kept 1)"
+alerts "${MAIN_REF}" open "$(kept 1)"
+scanned
+assert "open on the base branch: existing and green" codeql_row 0 0 1
+assert "open on the base branch: kept out" kept_out
+assert "open on the base branch: named by number" numbered 1
+
+codeql
+alerts "${PR_REF}" open "$(kept 1)"
+accept "${M}" "$(kept_entry)"
+accept "${B}" "$(kept_entry)"
+scanned
+assert "accepted: green" green
+assert "accepted: counted" codeql_row 0 1 0
+assert "accepted: kept out, with the path, the id and the reason of the entry" kept_out
+assert "accepted: named by number" numbered 1
+
+codeql
+alerts "${PR_REF}" open "$(kept 1)"
+accept "${M}" "$(kept_entry)"
+scanned
+assert "an entry that the change adds: green" green
+assert "an entry that the change adds: the row is there without its id, path and reason" kept_out
+assert "an entry that the change adds: the row names the alert" line_with "| added |" "CodeQL alert 1" "2027-01-31"
+
+codeql
+accept "${M}" "$(kept_entry 2027-02-28)"
+accept "${B}" "$(kept_entry)"
+scanned
+assert "an entry that the change edits: kept out" kept_out
+assert "an entry that the change edits: the dates are shown" line_with "| changed |" "2027-01-31" "2027-02-28"
+
+codeql
+alerts "${PR_REF}" open "$(kept 1)"
+accept "${B}" "$(kept_entry)"
+scanned
+assert "an entry that the change removes: red" red_with "CodeQL alert 1"
+assert "an entry that the change removes: the finding was there before, so it is kept out" kept_out
+assert "an entry that the change removes: named by number" numbered 1
+assert "an entry that the change removes: no line to accept it is offered" no_summary '{"id":'
+
+codeql
+alerts "${PR_REF}" open "$(kept 1)"
+accept "${M}" "$(kept_entry 2026-12-01)"
+accept "${B}" "$(kept_entry 2026-12-01)"
+scanned
+assert "an expired entry: red, by number" red_with "accept entries have expired for: CodeQL alert 1"
+assert "an expired entry: kept out" kept_out
+assert "an expired entry: the day it expired is said" line_with "alert 1" "2026-12-01"
+
+codeql
+accept "${M}" "$(kept_entry)"
+accept "${B}" "$(kept_entry)"
+scanned
+assert "an entry that matches nothing: green" green
+assert "an entry that matches nothing: kept out" kept_out
+assert "an entry that matches nothing: it is still said" summary "accept list entries for CodeQL rules that match no finding of this run: 1"
+
+codeql
+accept "${M}" "$(kept_entry | jq -c '.reason = ""')" "$(kept_entry | jq -c '."made-up-kept" = 1')" \
+  "$(kept_entry)" "$(kept_entry)"
+scanned
+assert "invalid entries for a CodeQL rule: red" red
+assert "invalid entries for a CodeQL rule: kept out, also a field name of theirs" kept_out
+assert "invalid entries for a CodeQL rule: named by their place in the list" summary "entry 1: reason is missing or empty"
+
+# Nothing to compare with, so nothing can be told to be new.
+# first_run: a run of main before there is a baseline.
+first_run() {
+  fresh
+  tracked src/a.ts
+  analyses "${MAIN_REF}" "$(analysis 11 "${JS}" "${M}")"
+  extracted 11
+  alerts "${MAIN_REF}" open "$(kept 1)"
+}
+first_run
+rm "${API}/contents/${M}/.github/security-baseline.json"
+REF=refs/heads/main LANGUAGES="${JS}" schedule workflow_dispatch
+assert "without a baseline: red, by number" red_with "CodeQL alert 1"
+assert "without a baseline: kept out" kept_out
+assert "without a baseline: counted as new" codeql_row 1 0 0
+assert "without a baseline: named by number" numbered 1
+
+pushed
+tracked src/a.ts
+analyses "${MAIN_REF}" "$(analysis 11 "${JS}" "${M}")"
+extracted 11
+alerts "${MAIN_REF}" open "$(kept 1)"
+rm "${API}/contents/${P}/.github/security-baseline.json"
+REF=refs/heads/main LANGUAGES="${JS}" push
+assert "a push without a baseline before it: red" red
+assert "a push without a baseline before it: kept out" kept_out
+
+codeql
+alerts "${PR_REF}" open "$(kept 1)"
+numbers "${M}" '[]'
+rm "${API}/contents/${B}/.github/security-baseline.json"
+scanned
+assert "the pull request that brings the scans in, a base without baseline or analysis: red" red
+assert "the pull request that brings the scans in: kept out" kept_out
+
+codeql
+alerts "${PR_REF}" open "$(kept 1)"
+one "$(kept 1)"
+numbers "${M}" '[1]'
+rm "${API}/contents/${B}/.github/security-baseline.json"
+analyses "${MAIN_REF}" "$(analysis 90 "${JS}" "${B}")"
+scanned
+assert "a number that the change adds without proof: red" red_with "the baseline adds 1 entries without proof"
+assert "a number that the change adds without proof: what the change's baseline holds is kept out" kept_out
+
+pushed
+tracked src/a.ts
+analyses "${MAIN_REF}" "$(analysis 11 "${JS}" "${M}")"
+extracted 11
+alerts "${MAIN_REF}" open "$(kept 7)"
+one "$(kept 7)"
+numbers "${M}" '[7]'
+jq -n --arg p "${KEPT_PATH}" '{status: "ahead", total_commits: 2, files: [{filename: $p}]}' |
+  put "compare/${P}...${M}.json"
+REF=refs/heads/main LANGUAGES="${JS}" push
+assert "a push that adds a number and touches the file: red" summary 'the baseline adds 7 \(codeql\)'
+assert "a push that adds a number and touches the file: kept out" kept_out
+
+# The number of the baseline cannot be read, so the alert may be that finding.
+main_run
+alerts "${MAIN_REF}" open "$(kept 7)"
+results_in 11 "$(found 7 abc:1 "${KEPT_PATH}")"
+rm "${API}/scanning/sarif/80.json"
+REF=refs/heads/main LANGUAGES="${JS}" schedule
+assert "what a baselined number stands for cannot be read: red" red_with "CodeQL alert 7"
+assert "what a baselined number stands for cannot be read: kept out" kept_out
+
+codeql
+alerts "${PR_REF}" open "$(kept 6)"
+results_in 11 "$(found 6 '' "${KEPT_PATH}")"
+analyses "${MAIN_REF}" "$(analysis 90 "${JS}" "${B}")"
+scanned
+assert "an alert without a fingerprint may be an old one under another number: kept out" kept_out
+assert "and red, by number" red_with "CodeQL alert 6"
+
+codeql
+alerts "${PR_REF}" open "$(kept 1)"
+printf 'made-up-kept' | put "scanning/analyses/${MAIN_REF}.fails"
+scanned
+assert "a base that cannot be read: red" red
+assert "a base that cannot be read: kept out" kept_out
+
+# What GitHub says when it fails can hold anything.
+for broken_call in "analyses/${PR_REF}" "alerts/${PR_REF}" "analyses/${MAIN_REF}" "sarif/11"; do
+  codeql
+  printf '%s %s:%s' "${KEPT_RULE}" "${KEPT_PATH}" "${KEPT_LINE}" | put "scanning/${broken_call}.fails"
+  scanned
+  assert "an error of GitHub on ${broken_call%%/*} of ${broken_call#*/} is red" red
+  assert "and none of its words are written out" kept_out
+  assert "but its status is" logged "HTTP 500"
+done
+codeql
+alerts "${PR_REF}" open "$(kept 1)"
+printf '%s %s' "${KEPT_RULE}" "${KEPT_PATH}" | put "scanning/alert/7.fails"
+numbers "${M}" '[7]'
+scanned
+assert "an error of GitHub on one alert is red" red
+assert "and none of its words are written out either" kept_out
+
+# Neither may a fault of the scripts.
+codeql
+alerts "${PR_REF}" open "$(kept 1 | jq -c '.rule.security_severity_level = null | .rule.severity = {"made-up-kept": 1}')"
+scanned
+assert "a fault while judging is red" test "${status}" -eq 1
+assert "it prints no trace" test -z "$(grep -F 'Traceback' <<<"${log}")"
+assert "and nothing of the finding" test -z "$(grep -F 'made-up-kept' <<<"${log}")"
+
+# What is new stays readable, and so does every other scanner.
+codeql
+results "${HIGH}" "${HIGH}"
+alerts "${PR_REF}" open "$(kept 1)" "$(alert 2 high error src/b.js)"
+numbers "${M}" '[1]'
+numbers "${B}" '[1]'
+scanned
+assert "a new finding beside a kept one: red, with its rule" red_with "${RULE}"
+assert "it names file and line" line_with "| high | ${RULE}" "src/b.js:5" "| yes |"
+assert "a line to accept it is offered" summary "{\"id\": \"${RULE}\", \"path\": \"src/b.js\""
+assert "the kept one stays out" kept_out
+assert "and is named by number" numbered 1
+assert "the existing finding of another scanner is listed as before" line_with "| high | CVE-1" "package-lock.json:3"
+
+dispatched
+alerts "${MAIN_REF}" open "$(kept 1)" "$(alert 2 high error src/b.js)"
+numbers "${M}" '[1]'
+REF=refs/heads/main LANGUAGES="${JS}" schedule
+assert "the weekly run names a new finding" line_with "| high | ${RULE}" "src/b.js:5"
+assert "and keeps the baselined one out" kept_out
+
+codeql
+many="$(jq -nc '[range(1; 601)]')"
+jq -nc --arg r "${KEPT_RULE}" --arg p "${KEPT_PATH}" --arg c "/language:${JS}" '
+  [range(1; 601) | {number: ., state: "open", tool: {name: "CodeQL"},
+    rule: {id: $r, security_severity_level: "low", severity: "note", description: "d"},
+    most_recent_instance: {category: $c, state: "open", location: {path: $p, start_line: 5}}}]' |
+  put "scanning/alerts/${PR_REF}.open.json"
+numbers "${M}" "${many}"
+numbers "${B}" "${many}"
+scanned
+assert "600 kept alerts: green" green
+assert "the list of numbers is cut short" summary "and 100 more"
+assert "the log names the last one" logged "codeql alert 600"
+assert "the comment stays within its limit" test "$(wc -c <"${TEXT}")" -lt 65000
 
 # --- the action -----------------------------------------------------------
 
