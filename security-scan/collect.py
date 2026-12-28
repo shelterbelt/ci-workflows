@@ -825,6 +825,7 @@ def read_zizmor(report_path, root):
 # not know ".mm", and honors comments that switch a rule off. It is therefore
 # given copies with plain names and without the power of those comments.
 
+NO_FILE = "(no file)"
 # Semgrep inside it passes over a larger file without a word.
 MOBSF_MAX_BYTES = 1000000
 MOBSF_DISARM = ((re.compile(rb"mobsf-ignore:"), rb"mobsf-ignore-off:"),
@@ -899,8 +900,10 @@ def read_mobsfscan(report_path, root):
         title = about.get("description", "")
         places = item.get("files") or []
         if not places:
-            # Something the app lacks: no file to name.
-            add_finding(found, finding(rule, [], "", "", severity, title, 0, key_part(rule) + "|"))
+            # Something the app lacks: no file to name. The key has the rule and
+            # an empty path; security-report and the accept list want a path.
+            add_finding(found, finding(rule, [], NO_FILE, "", severity, title, 0,
+                                       key_part(rule) + "|"))
         for place in places:
             path = names[posixpath.basename(place["file_path"])]
             number = place["match_lines"][0]
