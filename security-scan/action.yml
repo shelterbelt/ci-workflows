@@ -6,7 +6,7 @@ inputs:
     description: true reads the code with the Semgrep rules p/default, for a private repository; false for a public one, which has CodeQL. Must be given unless only is
     required: false
   exclude:
-    description: Files and folders of the repository that the code scanners, Semgrep and shellcheck, leave out, one per line. Settings are read everywhere. The report names each one and its number of files
+    description: Files and folders of the repository that the code scanners, Semgrep, shellcheck and mobsfscan, leave out, one per line. Settings are read everywhere. The report names each one and its number of files
     default: ''
   python-version:
     description: Python version that the requirements files are resolved for, such as 3.12. Must be given when the repository has requirements files
