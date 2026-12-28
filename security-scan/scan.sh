@@ -20,6 +20,11 @@
 # MAVEN_FILES_HOME, MAVEN_FILES_ERROR  What maven-files.sh made of it: a folder
 #              with .m2/repository, or why there is none.
 # TFVARS       JSON file of the repository with Terraform variables, or empty.
+# DEPENDENCY_REVIEW  The output vulnerable-changes of
+#              actions/dependency-review-action, or empty. Its findings are
+#              added to those of Trivy.
+# DEPENDENCY_REVIEW_EXPECTED  true or false: whether a pull request without that
+#              output is an error.
 # GITHUB_REPOSITORY  owner/name: the owner's shared actions may be named by a tag.
 # RETRY_WAIT_SECONDS  Wait between two tries of a download. Default 10.
 #
@@ -67,6 +72,10 @@ case "${ONLY:-}" in
     case "${CODE_RULES:-}" in
       true | false) ;;
       *) fail "the input code-rules must be true or false" ;;
+    esac
+    case "${DEPENDENCY_REVIEW_EXPECTED:-false}" in
+      true | false) ;;
+      *) fail "the input dependency-review-expected must be true or false" ;;
     esac
     ;;
   maven-packages) ;;
@@ -418,6 +427,12 @@ if [ "$compared" = 1 ] && [ -n "$base_sha" ]; then
   args+=(--base-report "$work/base.json")
   [ ! -s "$work/resolved-base" ] ||
     args+=(--base-python "$work/python-base.json" --base-resolved "$work/resolved-base")
+fi
+if [ -n "${DEPENDENCY_REVIEW:-}" ]; then
+  printf '%s' "$DEPENDENCY_REVIEW" >"$work/dependency-review.json"
+  args+=(--dependency-review "$work/dependency-review.json")
+elif [ "${EVENT:-}" = pull_request ] && [ "${DEPENDENCY_REVIEW_EXPECTED:-false}" = true ]; then
+  note "the dependency review gave no output"
 fi
 collect trivy "${args[@]}"
 

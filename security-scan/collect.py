@@ -158,6 +158,54 @@ def read_report(path):
     return packages, configs, found
 
 
+# --- GitHub's dependency review -------------------------------------------
+
+REVIEW_SEVERITIES = {"critical": "CRITICAL", "high": "HIGH", "moderate": "MEDIUM", "low": "LOW"}
+
+
+def read_review(path):
+    """(ecosystem, manifest, package, advisory, severity, title) for each
+    vulnerability of an added package in the output vulnerable-changes of
+    actions/dependency-review-action. Raises when the file is not that output."""
+    with open(path, encoding="utf-8") as handle:
+        changes = json.load(handle)
+    if not isinstance(changes, list):
+        raise ValueError("not a list of changes")
+    listed = []
+    for change in changes:
+        if change["change_type"] != "added":
+            continue
+        for item in change["vulnerabilities"]:
+            row = (change["ecosystem"], change["manifest"], change["name"],
+                   item["advisory_ghsa_id"], item["severity"], item["advisory_summary"])
+            if not all(isinstance(value, str) for value in row) or not all(row[1:4]):
+                raise ValueError("not a change")
+            listed.append(row)
+    return listed
+
+
+def written(ecosystem, name):
+    """A Python package has one name, however it is written."""
+    return re.sub(r"[-_.]+", "-", name).lower() if ecosystem == "pip" else name
+
+
+def with_review(found, review):
+    """Adds what dependency review found to the findings of Trivy. What both
+    report stays one finding, with the higher of the two severities."""
+    for ecosystem, manifest, name, advisory, severity, title in review:
+        severity = REVIEW_SEVERITIES.get(severity, "UNKNOWN")
+        key = "|".join(key_part(part) for part in (manifest, name, advisory))
+        new = finding(advisory, [], manifest, name, severity, title, 0, key)
+        same = [item for item in found.values()
+                if item["path"] == manifest and advisory in [item["rule"], *item["also"]]
+                and written(ecosystem, item["package"]) == written(ecosystem, name)]
+        for item in same:
+            if RANK[new["severity"]] < RANK[item["severity"]]:
+                item["severity"] = new["severity"]
+        if not same:
+            found[key] = new
+
+
 # --- what should have been examined ---------------------------------------
 
 def tracked_files(root):
@@ -1043,6 +1091,11 @@ def trivy(args):
             (packages, configs, found), args.head_python, args.head_resolved)
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         errors.append("there is no readable report of the resolved requirements of the head")
+    if args.dependency_review:
+        try:
+            with_review(found, read_review(args.dependency_review))
+        except (OSError, ValueError, KeyError, TypeError):
+            errors.append("the output of the dependency review cannot be read")
 
     empty = []
     try:
@@ -1102,7 +1155,7 @@ def main(argv):
         added.add_argument("--errors")
         added.add_argument("--out", required=True)
     for flag in ("--head-python", "--head-resolved", "--base-python", "--base-resolved",
-                 "--variables"):
+                 "--variables", "--dependency-review"):
         tools.choices["trivy"].add_argument(flag)
     tools.choices["trivy"].add_argument("--maven-given", action="store_true")
     tools.choices["semgrep"].add_argument("--base-dir")

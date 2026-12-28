@@ -1477,8 +1477,8 @@ assert "both are counted" codeql_row 2 0 0
 
 codeql
 alerts "${PR_REF}" open "$(alert 1 high error)"
-numbers "${M}" '[1]\'
-numbers "${B}" '[1]\'
+numbers "${M}" '[1]'
+numbers "${B}" '[1]'
 scanned
 assert "an alert in the baseline is green" green
 assert "and existing" codeql_row 0 0 1
@@ -1507,9 +1507,9 @@ assert "and green" green
 
 codeql
 alerts "${PR_REF}" open "$(alert 1 high error)"
-numbers "${M}" '[1]\'
-numbers "${B}" '[1]\'
-accept "${M}" "$(entry "${RULE}" src/a.ts 2026-12-01)"
+numbers "${M}" '[1]'
+numbers "${B}" '[1]'
+accept "${M}" "$(entry "${RULE}" src/a.ts 'Not reachable' 2026-12-01)"
 scanned
 assert "an expired entry turns it red, also when the baseline has it" red_with "accept entries have expired"
 
@@ -1530,67 +1530,67 @@ codeql
 analyses "${MAIN_REF}" "$(analysis 90 "${JS}" "${B}")"
 alerts "${MAIN_REF}" open "$(alert 7 high error)"
 one "$(alert 7 high error)"
-numbers "${M}" '[7]\'
+numbers "${M}" '[7]'
 scanned
 assert "a number added for an alert that is open on the base branch is right" green
 
 codeql
 analyses "${MAIN_REF}" "$(analysis 90 "${JS}" "${B}")"
 one "$(alert 7 high error src/untouched.ts)"
-numbers "${M}" '[7]\'
+numbers "${M}" '[7]'
 scanned
 assert "a number added for an alert that an analysed base does not have is red" \
   red_with "the baseline adds 1 entries without proof"
-assert "and the number is named" summary "the baseline adds 7 (codeql)"
+assert "and the number is named" summary 'the baseline adds 7 \(codeql\)'
 
 codeql
 analyses "${MAIN_REF}" "$(analysis 90 "${JS}" "${B}")"
 alerts "${MAIN_REF}" dismissed "$(alert 7 high error src/a.ts "${JS}" dismissed)"
 one "$(alert 7 high error)"
-numbers "${M}" '[7]\'
+numbers "${M}" '[7]'
 scanned
 assert "an alert dismissed on the base branch is one that the base has" green
 
 codeql
 one "$(alert 7 high error src/untouched.ts)"
-numbers "${M}" '[7]\'
+numbers "${M}" '[7]'
 scanned
 assert "while the base has no analysis, a number for a file the change does not touch is right" green
 assert "the alert is asked for by its number" called "code-scanning/alerts/7"
 
 codeql
 one "$(alert 7 high error package-lock.json)"
-numbers "${M}" '[7]\'
+numbers "${M}" '[7]'
 scanned
-assert "while the base has no analysis, a number for a touched file is red" summary "the baseline adds 7 (codeql)"
+assert "while the base has no analysis, a number for a touched file is red" summary 'the baseline adds 7 \(codeql\)'
 assert "it turns the run red" red
 
 codeql
 analyses "${MAIN_REF}" "$(analysis 90 python "${B}")"
 one "$(alert 7 high error src/untouched.ts)"
-numbers "${M}" '[7]\'
+numbers "${M}" '[7]'
 scanned
 assert "a base with no analysis of that language has no analysis for this purpose" green
 
 codeql
-numbers "${M}" '[7]\'
+numbers "${M}" '[7]'
 scanned
-assert "a number that cannot be read is red" summary "the baseline adds 7 (codeql)"
+assert "a number that cannot be read is red" summary 'the baseline adds 7 \(codeql\)'
 assert "it turns the run red as well" red
 
 codeql
 one "$(alert 7 high error src/untouched.ts | jq '.tool.name = "Semgrep"')"
-numbers "${M}" '[7]\'
+numbers "${M}" '[7]'
 scanned
-assert "a number of an alert of another tool is red" summary "the baseline adds 7 (codeql)"
+assert "a number of an alert of another tool is red" summary 'the baseline adds 7 \(codeql\)'
 
 codeql
 one "$(alert 7 high error src/untouched.ts)"
 jq -n --argjson f "$(jq -n '[range(300) | {filename: "f\(.)"}]')" \
   '{status: "ahead", total_commits: 1, files: $f}' | put "compare/${B}...${M}.json"
-numbers "${M}" '[7]\'
+numbers "${M}" '[7]'
 scanned
-assert "with a list of changed files that is cut off, the number is not proven" summary "the baseline adds 7 (codeql)"
+assert "with a list of changed files that is cut off, the number is not proven" summary 'the baseline adds 7 \(codeql\)'
 
 # pushed_codeql: a push to main whose commit has an analysis.
 pushed_codeql() {
@@ -1598,7 +1598,7 @@ pushed_codeql() {
   tracked src/a.ts
   analyses "${MAIN_REF}" "$(analysis 11 "${JS}" "${M}")"
   extracted 11
-  numbers "${M}" '[7]\'
+  numbers "${M}" '[7]'
   one "$(alert 7 high error "$1")"
   alerts "${MAIN_REF}" open "$(alert 7 high error "$1")"
 }
@@ -1607,12 +1607,12 @@ REF=refs/heads/main LANGUAGES="${JS}" push
 assert "on a push, a number added for an open alert of an untouched file is right" green
 pushed_codeql package-lock.json
 REF=refs/heads/main LANGUAGES="${JS}" push
-assert "on a push, a number added for a touched file is red" summary "the baseline adds 7 (codeql)"
+assert "on a push, a number added for a touched file is red" summary 'the baseline adds 7 \(codeql\)'
 
 codeql
 alerts "${PR_REF}" open "$(alert 1 high error)"
-numbers "${M}" '[]\'
-numbers "${B}" '[1]\'
+numbers "${M}" '[]'
+numbers "${B}" '[1]'
 scanned
 assert "a number that the change removes still counts until it is merged" green
 assert "and the removal is listed" summary "removed: codeql: 1"
@@ -1742,7 +1742,7 @@ dispatched() {
   alerts "${MAIN_REF}" open "$(alert 1 high error)"
 }
 dispatched
-numbers "${M}" '[1]\'
+numbers "${M}" '[1]'
 REF=refs/heads/main LANGUAGES="${JS}" schedule workflow_dispatch
 assert "a run outside a pull request lists the known alerts and is green" green
 assert "as existing" codeql_row 0 0 1

@@ -9,11 +9,14 @@ WORKDIR holds what report.sh collected:
     results/<scan>/*.json            the result files that come from other jobs
     accept.change, accept.base       the accept list on both sides
     baseline.change, baseline.base   the baseline on both sides
+    codeql.json                      what codeql.py read from GitHub, for a
+                                     public repository
 and gets the folder out/ with summary.md, comment.md, baseline-candidate.json
 and verdict. A file that is missing was missing or unreadable.
 
 A result from another job may have been made next to code of the change, so it
-speaks for its one scanner only: see FROM_ANOTHER_JOB.
+speaks for its one scanner only: see FROM_ANOTHER_JOB. No result file speaks for
+CodeQL.
 
 SECURITY_TODAY (YYYY-MM-DD) sets the date in tests; the action leaves it empty.
 Everything that cannot be read is a failure.
@@ -37,6 +40,9 @@ DAYS = 90
 # each of them stands for. It is here and not an input: a caller has no reason to
 # widen it.
 FROM_ANOTHER_JOB = {"security-xcode": "xcode-analyzer"}
+# The severity of a CodeQL alert whose rule has no security severity, by its
+# level: only an error blocks.
+CODEQL_LEVELS = {"error": "high", "warning": "medium", "note": "low", "none": "low"}
 
 
 # --- reading --------------------------------------------------------------
@@ -143,6 +149,9 @@ def read_scans(work, names, snapshot, problems):
             what = f"of the artifact {artifact}" if artifact else "of a scan of this job"
             problems.append(f"the result {what} cannot be read")
             continue
+        if result["scanner"] == "codeql":
+            problems.append("a result file may not speak for CodeQL")
+            continue
         # Refused before it is merged: a list under "base" of another scanner
         # would make a new finding look old.
         if artifact is None:
@@ -173,6 +182,71 @@ def read_scans(work, names, snapshot, problems):
                 scan["base"][item["key"]] += item["count"]
         problems += [f"{result['scanner']}: {error}" for error in result["errors"]]
     return scans
+
+
+# --- CodeQL ---------------------------------------------------------------
+
+def codeql_severity(alert):
+    security = alert["security"]
+    if security is None:
+        return CODEQL_LEVELS.get(alert["level"], "unknown")
+    return security if security in RANK else "unknown"
+
+
+def codeql_scan(codeql):
+    """What GitHub says of CodeQL, as one more scan. An alert is keyed by its
+    number, which the baseline holds instead of what the alert is about."""
+    head = {}
+    for alert in codeql["alerts"]:
+        key = str(alert["number"])
+        head[key] = {"rule": alert["rule"], "also": [], "path": alert["path"], "package": "",
+                     "severity": codeql_severity(alert), "title": alert["title"],
+                     "line": alert["line"], "key": key, "count": 1}
+    examined = []
+    for entry in codeql["languages"]:
+        unit = {"codeql": "files", "tracked": "tracked files"}.get(entry["source"],
+                                                                   "files, as nothing was read")
+        examined.append({"path": entry["language"], "count": entry["files"] or 0, "unit": unit})
+    covers = ("code, on a pull request only what the change touches"
+              if codeql["pull_request"] else "code")
+    return {"covers": {covers}, "examined": examined, "excluded": set(), "head": head,
+            "base": Counter(), "has_base": False, "compare": "baseline", "other_job": False}
+
+
+def codeql_counted_by(codeql):
+    """Who says how many files were read."""
+    by_source = {}
+    for entry in codeql["languages"]:
+        by_source.setdefault(entry["source"], []).append(entry["language"])
+    lines = []
+    if "codeql" in by_source:
+        lines.append(f"CodeQL, {', '.join(by_source['codeql'])}: the files are counted "
+                     "as CodeQL says it read them.")
+    if "tracked" in by_source:
+        lines.append(f"CodeQL, {', '.join(by_source['tracked'])}: tracked files; "
+                     "GitHub does not say how many CodeQL read.")
+    return lines
+
+
+def codeql_proven(number, codeql, changed):
+    """Whether an alert number that the change adds to the baseline was there
+    before: open on the base branch, or, where that cannot be asked, of a file
+    that the change does not touch."""
+    if codeql is None:
+        return False
+    base = codeql["base"]
+    if base is not None and number in base["open"]:
+        return True
+    alert = codeql["added"].get(str(number))
+    if alert is None or changed is None:
+        return False
+    if codeql["pull_request"]:
+        # A base branch with an analysis of the language has no such alert.
+        if base is None or alert["category"] in base["categories"]:
+            return False
+        if base["categories"] and not alert["category"]:
+            return False
+    return alert["path"] not in changed
 
 
 # --- the accept list ------------------------------------------------------
@@ -288,7 +362,7 @@ def proof(scans, changed, scanner, key, old, added):
     return min(added, max(0, item["count"] - old))
 
 
-def judge_baseline(scans, changed, change, base):
+def judge_baseline(scans, changed, change, base, codeql):
     """Returns (effective, added, removed, unproven). The version of the base
     counts, plus those added entries for which the base has the finding."""
     new, new_codeql = change
@@ -306,10 +380,18 @@ def judge_baseline(scans, changed, change, base):
                 unproven.append((scanner, key))
         for key, count in sorted((before - after).items()):
             removed.append((scanner, key, count))
+    known = set(old_codeql)
     for number in sorted(new_codeql - old_codeql):
         added.append(("codeql", str(number), 1))
-        unproven.append(("codeql", str(number)))
+        if codeql_proven(number, codeql, changed):
+            known.add(number)
+        else:
+            unproven.append(("codeql", str(number)))
     removed += [("codeql", str(number), 1) for number in sorted(old_codeql - new_codeql)]
+    # A pull request does not bring what its base branch already has.
+    if codeql and codeql["base"]:
+        known |= set(codeql["base"]["open"])
+    effective["codeql"] = Counter(str(number) for number in known)
     return effective, added, removed, unproven
 
 
@@ -563,6 +645,10 @@ def main(work):
     scans = read_scans(work, context["results"], snapshot, problems)
     if not scans and not problems and not context["not_run"]:
         problems.append("there is no scan result to judge")
+    codeql = None
+    if os.path.exists(os.path.join(work, "codeql.json")):
+        codeql = strict_json(os.path.join(work, "codeql.json"))
+        scans["codeql"] = codeql_scan(codeql)
 
     accept_errors, notes = [], []
     after = raw_entries(os.path.join(work, "accept.change"))
@@ -579,7 +665,7 @@ def main(work):
 
     accept_rows, baseline_rows, baseline_added, baseline_removed, unproven = [], [], [], [], []
     if snapshot:
-        effective = change[0]
+        effective = dict(change[0], codeql=Counter(str(number) for number in change[1]))
     else:
         before = raw_entries(os.path.join(work, "accept.base"))
         if before is None:
@@ -592,7 +678,7 @@ def main(work):
             base = ({}, set())
         changed = context["changed_files"]
         effective, baseline_added, baseline_removed, unproven = judge_baseline(
-            scans, None if changed is None else set(changed), change, base)
+            scans, None if changed is None else set(changed), change, base, codeql)
 
     rows, totals = judge(scans, entries, effective, snapshot, today)
     expired = [r for r in rows["new"] if r["expired"]]
@@ -640,6 +726,9 @@ def main(work):
                     for e in s["examined"] if e["unit"] == "packages")
     header += ["", f"Dependency manifests: {manifests}", "",
                f"Secrets: {md(secret['detail'])}" + (f" {secret['url']}" if secret["url"] else "")]
+    if codeql:
+        for line in codeql_counted_by(codeql):
+            header += ["", md(line)]
     about = about_other_jobs(scans, context["changed_files"], snapshot)
     for line in about:
         header += ["", md(line)]
@@ -695,13 +784,20 @@ def main(work):
     with open(os.path.join(out, "comment.md"), "w", encoding="utf-8") as handle:
         handle.write(assemble([MARKER] + header, blocks, COMMENT_LIMIT))
 
+    # On a pull request CodeQL reports on changed code only, so what the base
+    # branch has open is part of the list too. The whole list is that of a run
+    # outside a pull request.
+    numbers = set()
+    if codeql:
+        numbers = {alert["number"] for alert in codeql["alerts"]}
+        numbers |= set((codeql["base"] or {}).get("open", []))
     candidate = {
         "schema": 1,
         "created": today.isoformat(),
         "findings": {name: sorted(key for key, item in scan["head"].items()
                                   for _ in range(item["count"]))
-                     for name, scan in sorted(scans.items())},
-        "codeql": [],
+                     for name, scan in sorted(scans.items()) if name != "codeql"},
+        "codeql": sorted(numbers),
     }
     with open(os.path.join(out, "baseline-candidate.json"), "w", encoding="utf-8") as handle:
         json.dump(candidate, handle, indent=2)

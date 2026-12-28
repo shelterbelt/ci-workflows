@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Collects what evaluate.py judges: the results of the scans, the accept list and
-# the baseline on both sides, and GitGuardian's result. Then writes the run
-# summary and the text of the pull request comment, and ends with the verdict. It
-# runs no code of the change and needs no checkout. It writes nothing to the
-# repository: the comment is written by security-comment, in a job of its own.
+# the baseline on both sides, GitGuardian's result and, for a public repository,
+# what CodeQL found (codeql.py). Then writes the run summary and the text of the
+# pull request comment, and ends with the verdict. It runs no code of the change,
+# and needs a checkout only with CODEQL_LANGUAGES, to count files. It writes
+# nothing to the repository: the comment is written by security-comment, in a job
+# of its own.
 #
 # RESULTS        Folder with the result files of the scans that ran in this job:
 #                the output "results" of security-scan.
@@ -14,13 +16,17 @@
 #                the calling job needs no other.
 # ACCEPT_FILE    Path of the accept list in the repository.
 # BASELINE_FILE  Path of the baseline in the repository.
-# GH_TOKEN       contents: read, checks: read, pull-requests: read; and
-#                actions: read when ARTIFACTS is not empty.
+# CODEQL_LANGUAGES  Space-separated CodeQL languages of a public repository; may
+#                be empty.
+# GH_TOKEN       contents: read, checks: read, pull-requests: read; actions: read
+#                when ARTIFACTS is not empty; and what reads code scanning
+#                results when CODEQL_LANGUAGES is not empty.
 # EVENT, REF_TYPE, REF_NAME, BEFORE, PR_HEAD_SHA, DEFAULT_BRANCH
 #                from the event.
 #
 # Needs GITHUB_REPOSITORY, GITHUB_SHA, GITHUB_STEP_SUMMARY, GITHUB_OUTPUT,
 # RUNNER_TEMP, gh, jq and python3, and GITHUB_RUN_ID when ARTIFACTS is not empty.
+# With CODEQL_LANGUAGES also GITHUB_REF, GITHUB_BASE_REF and git.
 #
 # The last line of the log is "security: passed" or "security: failed: ...".
 # Exit status: 0 passed, 1 anything else. Whatever cannot be read is a failure.
@@ -222,6 +228,13 @@ fetch "$baseline_file" "$sha" "$work/baseline.change"
 if [ "$kind" = change ] && [ -n "$base" ]; then
   fetch "$accept_file" "$base" "$work/accept.base"
   fetch "$baseline_file" "$base" "$work/baseline.base"
+fi
+
+# --- CodeQL ---------------------------------------------------------------
+
+if [ -n "${CODEQL_LANGUAGES:-}" ]; then
+  EVENT="${EVENT:-}" python3 -I "$here/codeql.py" "$work" ||
+    problem "what CodeQL found cannot be collected"
 fi
 
 # --- GitGuardian ----------------------------------------------------------

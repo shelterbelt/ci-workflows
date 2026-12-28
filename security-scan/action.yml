@@ -32,6 +32,14 @@ inputs:
     description: JSON file of the repository, its name ending in .json, with Terraform variables that switch on what is off by default. Keys that look like secrets are refused
     required: false
     default: ''
+  dependency-review:
+    description: The output vulnerable-changes of actions/dependency-review-action, run by an earlier step of the job with warn-only. Its findings are added to those of Trivy
+    required: false
+    default: ''
+  dependency-review-expected:
+    description: true makes a pull request without that output an error. For a public repository, where dependency review runs
+    required: false
+    default: 'false'
 
 outputs:
   results:
@@ -65,6 +73,8 @@ runs:
         ONLY: ${{ inputs.only }}
         PYTHON_VERSION: ${{ inputs.python-version }}
         TFVARS: ${{ inputs.tfvars }}
+        DEPENDENCY_REVIEW: ${{ inputs.dependency-review }}
+        DEPENDENCY_REVIEW_EXPECTED: ${{ inputs.dependency-review-expected }}
         MAVEN_PACKAGES: ${{ inputs.maven-packages }}
         MAVEN_FILES_HOME: ${{ steps.maven.outputs.home }}
         MAVEN_FILES_ERROR: ${{ steps.maven.outputs.error }}

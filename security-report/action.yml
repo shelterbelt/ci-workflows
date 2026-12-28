@@ -21,8 +21,12 @@ inputs:
     description: Path of the baseline in the repository
     required: false
     default: .github/security-baseline.json
+  codeql-languages:
+    description: Space-separated CodeQL languages of a public repository, such as javascript-typescript python actions. The calling job needs the jobs that analyse them and has a checkout. Empty for a private repository
+    required: false
+    default: ''
   github-token:
-    description: Token that reads the repository, its pull requests and the check runs, and the artifacts of the run when artifacts is not empty
+    description: Token that reads the repository, its pull requests and the check runs, the artifacts of the run when artifacts is not empty, and the code scanning results when codeql-languages is not empty
     required: false
     default: ${{ github.token }}
 
@@ -42,6 +46,7 @@ runs:
         NEEDS: ${{ inputs.needs }}
         ACCEPT_FILE: ${{ inputs.accept-file }}
         BASELINE_FILE: ${{ inputs.baseline-file }}
+        CODEQL_LANGUAGES: ${{ inputs.codeql-languages }}
         GH_TOKEN: ${{ inputs.github-token }}
         EVENT: ${{ github.event_name }}
         REF_TYPE: ${{ github.ref_type }}
