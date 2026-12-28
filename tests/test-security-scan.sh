@@ -1135,7 +1135,7 @@ section "python: what is resolved"
 
 # readable: security-report takes the result file in "result" as one.
 readable() {
-  python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import evaluate; evaluate.read_result(sys.argv[2])' \
+  python3 -I -B -c 'import sys; sys.path.insert(0, sys.argv[1]); import evaluate; evaluate.read_result(sys.argv[2])' \
     "${REPO_ROOT}/security-report" "${result}" 2>/dev/null
 }
 
