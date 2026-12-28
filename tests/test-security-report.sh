@@ -1372,11 +1372,17 @@ analysis() {
     '{id: $id, category: ("/language:" + $l), commit_sha: $c, error: $e,
       created_at: "2026-12-27T00:00:00Z", tool: {name: "CodeQL"}}'
 }
-# analyses REF ENTRY...
+# analyses REF ENTRY...: GitHub has the SARIF of every analysis, empty here
+# unless a test writes another.
 analyses() {
-  local ref="$1"
+  local ref="$1" id
   shift
   printf '%s\n' "$@" | jq -cs . | put "scanning/analyses/${ref}.json"
+  for id in $(printf '%s\n' "$@" | jq -r .id); do
+    [ -f "${API}/scanning/sarif/${id}.json" ] ||
+      echo '{"runs": [{"tool": {"driver": {"name": "CodeQL"}}, "results": []}]}' |
+      put "scanning/sarif/${id}.json"
+  done
 }
 # alert NUMBER SECURITY LEVEL [PATH] [LANGUAGE] [STATE]: one alert. SECURITY is
 # empty for a rule without a security severity.

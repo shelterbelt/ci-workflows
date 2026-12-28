@@ -194,8 +194,7 @@ def codeql_severity(alert):
 
 
 def codeql_scan(codeql):
-    """What GitHub says of CodeQL, as one more scan. An alert is keyed by its
-    number, which the baseline holds instead of what the alert is about."""
+    """What GitHub says of CodeQL, as one more scan, keyed by alert number."""
     head = {}
     for alert in codeql["alerts"]:
         key = str(alert["number"])
@@ -237,8 +236,13 @@ def codeql_proven(number, codeql, changed):
     base = codeql["base"]
     if base is not None and number in base["open"]:
         return True
-    alert = codeql["added"].get(str(number))
-    if alert is None or changed is None:
+    alert = codeql["baseline"].get(str(number))
+    if alert is None:
+        return False
+    # The base branch may have the finding under another number.
+    if base is not None and alert["key"] is not None and alert["key"] in base["keys"]:
+        return True
+    if changed is None:
         return False
     if codeql["pull_request"]:
         # A base branch with an analysis of the language has no such alert.
@@ -362,6 +366,24 @@ def proof(scans, changed, scanner, key, old, added):
     return min(added, max(0, item["count"] - old))
 
 
+def codeql_known(codeql, numbers):
+    """The alerts of the run that are known: by one of these numbers, or by the
+    rule, path and fingerprint that one of them stands for, or because the base
+    branch of the pull request has them."""
+    if not codeql:
+        return Counter(str(number) for number in numbers)
+    base = codeql["base"] or {"open": [], "keys": []}
+    numbers = set(numbers) | set(base["open"])
+    keys = set(base["keys"])
+    for number in numbers:
+        alert = codeql["baseline"].get(str(number))
+        if alert and alert["key"] is not None:
+            keys.add(alert["key"])
+        keys |= {a["key"] for a in codeql["alerts"] if a["number"] == number and a["key"]}
+    return Counter(str(a["number"]) for a in codeql["alerts"]
+                   if a["number"] in numbers or (a["key"] is not None and a["key"] in keys))
+
+
 def judge_baseline(scans, changed, change, base, codeql):
     """Returns (effective, added, removed, unproven). The version of the base
     counts, plus those added entries for which the base has the finding."""
@@ -388,10 +410,7 @@ def judge_baseline(scans, changed, change, base, codeql):
         else:
             unproven.append(("codeql", str(number)))
     removed += [("codeql", str(number), 1) for number in sorted(old_codeql - new_codeql)]
-    # A pull request does not bring what its base branch already has.
-    if codeql and codeql["base"]:
-        known |= set(codeql["base"]["open"])
-    effective["codeql"] = Counter(str(number) for number in known)
+    effective["codeql"] = codeql_known(codeql, known)
     return effective, added, removed, unproven
 
 
@@ -665,7 +684,7 @@ def main(work):
 
     accept_rows, baseline_rows, baseline_added, baseline_removed, unproven = [], [], [], [], []
     if snapshot:
-        effective = dict(change[0], codeql=Counter(str(number) for number in change[1]))
+        effective = dict(change[0], codeql=codeql_known(codeql, change[1]))
     else:
         before = raw_entries(os.path.join(work, "accept.base"))
         if before is None:
@@ -789,8 +808,10 @@ def main(work):
     # outside a pull request.
     numbers = set()
     if codeql:
-        numbers = {alert["number"] for alert in codeql["alerts"]}
-        numbers |= set((codeql["base"] or {}).get("open", []))
+        base = codeql["base"] or {"open": [], "keys": []}
+        numbers = set(base["open"]) | {
+            alert["number"] for alert in codeql["alerts"]
+            if alert["key"] is None or alert["key"] not in base["keys"]}
     candidate = {
         "schema": 1,
         "created": today.isoformat(),

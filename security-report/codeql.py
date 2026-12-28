@@ -9,6 +9,11 @@ both sides into WORKDIR. It writes WORKDIR/codeql.json for evaluate.py and adds
 what makes the verdict red to WORKDIR/errors. Those lines hold nothing from the
 change or from GitHub's answers but the names of the configured languages.
 
+GitHub can give one finding another alert number on another ref. A finding is
+therefore also known by its rule, its path and GitHub's fingerprint of the
+flagged lines, which only the SARIF of an analysis holds. The baseline holds
+numbers only, so what each number stands for is read here.
+
 CODEQL_LANGUAGES  Space-separated CodeQL languages of the repository.
 EVENT             github.event_name
 GH_TOKEN          Token that reads the repository's code scanning results.
@@ -45,8 +50,8 @@ EXTRACTED = "/diagnostics/successfully-extracted-files"
 TRIES = 6
 WAIT_SECONDS = "10"
 # Alerts that are asked for one by one, for the numbers that a change adds to the
-# baseline.
-LOOKUPS = 200
+# baseline, and for what the numbers of the baseline stand for.
+LOOKUPS = 500
 
 
 class Unreadable(Exception):
@@ -185,6 +190,41 @@ def of_language(language, path):
     return path.lower().endswith(SUFFIXES[language])
 
 
+def sarif_of(analysis, cache={}):
+    """The SARIF of an analysis, asked for once."""
+    number = int(analysis["id"])
+    if number not in cache:
+        cache[number] = get(f"analyses/{number}", accept="application/sarif+json")
+    return cache[number]
+
+
+def identity(rule, path, fingerprint):
+    return json.dumps([rule, path, fingerprint])
+
+
+def identities(sarif):
+    """What each alert number of an analysis stands for."""
+    found = {}
+    try:
+        for run in sarif["runs"]:
+            for result in run.get("results") or []:
+                number = (result.get("properties") or {}).get("github/alertNumber")
+                fingerprint = (result.get("partialFingerprints") or {}).get(
+                    "primaryLocationLineHash")
+                if not (isinstance(number, int) and fingerprint):
+                    continue
+                path = result["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
+                rule = result.get("ruleId") or result["rule"]["id"]
+                found[number] = identity(rule, path, fingerprint)
+    except (KeyError, IndexError, TypeError, AttributeError) as error:
+        raise Unreadable() from error
+    return found
+
+
+def newest(analyses):
+    return max(analyses, key=lambda a: (a["created_at"], a["id"]))
+
+
 def extracted(sarif):
     """The files that CodeQL says it extracted, or None when it does not say."""
     said, files = False, set()
@@ -205,8 +245,7 @@ def extracted(sarif):
 def counted(language, analysis, problems):
     """How many files of the language the analysis read, and who says so."""
     try:
-        files = extracted(get(f"analyses/{int(analysis['id'])}",
-                              accept="application/sarif+json"))
+        files = extracted(sarif_of(analysis))
         source = "codeql"
         if files is None:
             files = sum(1 for path in tracked_files() if of_language(language, path))
@@ -224,12 +263,16 @@ def counted(language, analysis, problems):
 
 def base_of(ref, problems):
     """What the base branch of a pull request has, or None when it cannot be read."""
+    keys = set()
     try:
-        found = listed("analyses", ref)
-        categories = sorted({a["category"] for a in found if not a.get("error")})
+        found = [a for a in listed("analyses", ref) if not a.get("error")]
+        categories = sorted({a["category"] for a in found})
+        for name in categories:
+            latest = newest([a for a in found if a["category"] == name])
+            keys |= set(identities(sarif_of(latest)).values())
     except NeverAnalysed:
         categories = []
-    except (Unreadable, KeyError, TypeError, AttributeError):
+    except (Unreadable, KeyError, TypeError, AttributeError, ValueError):
         problems.append("the CodeQL analyses of the base branch cannot be read")
         return None
     numbers = []
@@ -239,7 +282,7 @@ def base_of(ref, problems):
         except Unreadable:
             problems.append("the CodeQL alerts of the base branch cannot be read")
             return None
-    return {"categories": categories, "open": numbers}
+    return {"categories": categories, "open": numbers, "keys": sorted(keys)}
 
 
 def baseline_numbers(path):
@@ -251,7 +294,9 @@ def baseline_numbers(path):
 
 
 def looked_up(number):
-    """The alert of this number, or None when there is no such CodeQL alert."""
+    """The alert of this number and what it stands for where GitHub last saw it,
+    or None when there is no such CodeQL alert. What it stands for is None when
+    the analysis of that place cannot be read."""
     try:
         alert = get(f"alerts/{number}")
         if alert["tool"]["name"] != "CodeQL":
@@ -261,7 +306,17 @@ def looked_up(number):
         return None
     if found["number"] != number:
         return None
-    return {"path": found["path"], "category": found["category"]}
+    key = None
+    try:
+        instance = alert["most_recent_instance"]
+        there = [a for a in listed("analyses", instance["ref"])
+                 if a["category"] == instance["category"]
+                 and a["commit_sha"] == instance["commit_sha"]]
+        if there:
+            key = identities(sarif_of(newest(there))).get(number)
+    except (Unreadable, KeyError, TypeError, ValueError):
+        pass
+    return {"path": found["path"], "category": found["category"], "key": key}
 
 
 def collect(work, languages, problems):
@@ -269,7 +324,8 @@ def collect(work, languages, problems):
     ref, sha = os.environ["GITHUB_REF"], os.environ["GITHUB_SHA"]
     pull_request = event == "pull_request"
     result = {"pull_request": pull_request, "languages": [], "alerts": [], "base": None,
-              "added": {}}
+              "baseline": {}}
+    keys = {}
 
     try:
         chosen = analyses_of(ref, sha, languages)
@@ -286,10 +342,16 @@ def collect(work, languages, problems):
             problems.append(f"the CodeQL analysis of {language} ended with an error")
         else:
             files, source = counted(language, analysis, problems)
+            if source:
+                try:
+                    keys.update(identities(sarif_of(analysis)))
+                except Unreadable:
+                    problems.append(f"the CodeQL analysis of {language} cannot be read")
         result["languages"].append({"language": language, "files": files, "source": source})
 
     try:
-        result["alerts"] = alerts_of(ref)
+        result["alerts"] = [dict(alert, key=keys.get(alert["number"]))
+                            for alert in alerts_of(ref)]
     except Unreadable:
         problems.append("the CodeQL alerts of this run cannot be read")
 
@@ -300,14 +362,22 @@ def collect(work, languages, problems):
         else:
             problems.append("the base branch of the pull request is not known")
 
+    change = baseline_numbers(os.path.join(work, "baseline.change"))
+    before = baseline_numbers(os.path.join(work, "baseline.base"))
+    base = result["base"] or {"open": [], "keys": []}
+    # A number of the baseline is looked up only where it can matter: for an
+    # alert that is not known by its number, and as proof for an added one.
+    known = change if event in ("schedule", "workflow_dispatch") else before
+    unmatched = any(alert["number"] not in known and alert["number"] not in base["open"]
+                    and alert["key"] not in base["keys"] for alert in result["alerts"])
+    wanted = set()
+    if unmatched:
+        wanted |= change | before
     if event in ("pull_request", "push"):
-        added = (baseline_numbers(os.path.join(work, "baseline.change"))
-                 - baseline_numbers(os.path.join(work, "baseline.base")))
-        # What the base branch has open needs no further question.
-        added -= set((result["base"] or {}).get("open", []))
-        if len(added) > LOOKUPS:
-            problems.append(f"the baseline adds more than {LOOKUPS} CodeQL alerts at once")
-        result["added"] = {str(n): looked_up(n) for n in sorted(added)[:LOOKUPS]}
+        wanted |= change - before - set(base["open"])
+    if len(wanted) > LOOKUPS:
+        problems.append(f"more than {LOOKUPS} CodeQL alerts of the baseline would have to be read")
+    result["baseline"] = {str(n): looked_up(n) for n in sorted(wanted)[:LOOKUPS]}
     return result
 
 
