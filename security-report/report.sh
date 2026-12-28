@@ -426,7 +426,7 @@ jq -n \
   def lines: split("\n") | map(select(. != ""));
   {kind: $kind, errors: ($errors | lines), results: ($names | lines), not_run: ($not_run | lines),
    changed_files: $changed, accept_path: $accept, baseline_path: $baseline,
-   secrets: {state: $state, reason: $reason, detail: $detail, url: $url, commits: $commits}}' \
+   guardian: {state: $state, reason: $reason, detail: $detail, url: $url, commits: $commits}}' \
   >"$work/context.json" || stop "what was collected cannot be written"
 
 python3 -I "$here/evaluate.py" "$work" || stop "the findings cannot be evaluated"

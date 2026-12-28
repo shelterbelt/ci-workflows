@@ -4,7 +4,7 @@ the run summary, the pull request comment and the baseline candidate.
     python3 -I evaluate.py WORKDIR
 
 WORKDIR holds what report.sh collected:
-    context.json                     event, problems, changed files, secrets
+    context.json                     event, problems, changed files, GitGuardian's answer
     local/*.json                     the result files of the scans of this job
     results/<scan>/*.json            the result files that come from other jobs
     accept.change, accept.base       the accept list on both sides
@@ -844,9 +844,9 @@ def main(work):
         reasons.append(f"the baseline adds {len(unproven)} entries without proof that the base has them")
     if problems:
         reasons.append(f"{len(set(problems))} problems with the scans or the run")
-    secret = context["secrets"]
-    if secret["state"] not in ("passed", "not-asked"):
-        reasons.append(secret["reason"])
+    guardian = context["guardian"]
+    if guardian["state"] not in ("passed", "not-asked"):
+        reasons.append(guardian["reason"])
     verdict = "security: passed" if not reasons else f"security: failed: {'; '.join(reasons)}"
 
     # --- the report -------------------------------------------------------
@@ -859,14 +859,14 @@ def main(work):
             f"| {md(name)}: {md(', '.join(sorted(scan['covers'])))} "
             f"| {examined_cell(scan['examined'])} "
             f"| {total['new']} | {total['accepted']} | {total['existing']} |")
-    asked = f"{md(secret['commits'])} commits scanned" if secret["commits"] else "see below"
+    asked = f"{md(guardian['commits'])} commits scanned" if guardian["commits"] else "see below"
     header.append(f"| Secrets: GitGuardian | {asked} | - | - | - |")
 
     # Only the scans of this job can say which dependencies were examined.
     manifests = sum(1 for s in scans.values() if not s["other_job"]
                     for e in s["examined"] if e["unit"] == "packages")
     header += ["", f"Dependency manifests: {manifests}", "",
-               f"Secrets: {md(secret['detail'])}" + (f" {secret['url']}" if secret["url"] else "")]
+               f"Secrets: {md(guardian['detail'])}" + (f" {guardian['url']}" if guardian["url"] else "")]
     if codeql:
         for line in codeql_counted_by(codeql):
             header += ["", md(line)]
@@ -968,7 +968,7 @@ def main(work):
                         f"{item['package']} (x{row['count']}): {item['title']}"))
     for line in about + failures + sorted(warnings) + accept_rows + baseline_rows:
         print(plain(line))
-    print(plain(f"Secrets: {secret['detail']} {secret['url']}"))
+    print(plain(f"Secrets: {guardian['detail']} {guardian['url']}"))
     print(f"::{token}::")
 
 

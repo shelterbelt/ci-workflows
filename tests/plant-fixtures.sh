@@ -279,7 +279,7 @@ check() {
   cat >"${work}/context.json" <<'EOF'
 {"kind": "change", "errors": [], "results": [], "not_run": [], "changed_files": [],
  "accept_path": ".github/security-accept.json", "baseline_path": ".github/security-baseline.json",
- "secrets": {"state": "not-asked", "reason": "", "detail": "not asked", "url": "", "commits": ""}}
+ "guardian": {"state": "not-asked", "reason": "", "detail": "not asked", "url": "", "commits": ""}}
 EOF
   echo '{"schema": 1, "accepted": []}' >"${work}/accept.change"
   cp "${work}/accept.change" "${work}/accept.base"
