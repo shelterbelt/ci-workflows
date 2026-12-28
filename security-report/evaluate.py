@@ -12,6 +12,9 @@ WORKDIR holds what report.sh collected:
 and gets the folder out/ with summary.md, comment.md, baseline-candidate.json
 and verdict. A file that is missing was missing or unreadable.
 
+A result from another job may have been made next to code of the change, so it
+speaks for its one scanner only: see FROM_ANOTHER_JOB.
+
 SECURITY_TODAY (YYYY-MM-DD) sets the date in tests; the action leaves it empty.
 Everything that cannot be read is a failure.
 """
@@ -20,6 +23,7 @@ import datetime
 import glob
 import json
 import os
+import posixpath
 import re
 import secrets
 import sys
@@ -29,6 +33,10 @@ BLOCKING = ("critical", "high", "unknown")
 RANK = {"critical": 0, "high": 1, "unknown": 2, "medium": 3, "low": 4}
 MARKER = "<!-- security-report -->"
 DAYS = 90
+# The artifacts that may hold a result from another job, and the one scanner that
+# each of them stands for. It is here and not an input: a caller has no reason to
+# widen it.
+FROM_ANOTHER_JOB = {"security-xcode": "xcode-analyzer"}
 
 
 # --- reading --------------------------------------------------------------
@@ -97,28 +105,57 @@ def merge(found, item):
 
 
 def result_files(work, names, problems):
-    """(what it is called in a problem, path) of each result file."""
-    found = [("of a scan of this job", path)
+    """(the artifact, or None for a scan of this job; path) of each result file.
+    Those of this job come first: a scanner that ran here cannot be spoken for."""
+    found = [(None, path)
              for path in sorted(glob.glob(os.path.join(glob.escape(work), "local", "*.json")))]
     for name in sorted(names):
-        paths = sorted(glob.glob(os.path.join(glob.escape(work), "results", glob.escape(name), "*.json")))
+        if name not in FROM_ANOTHER_JOB:
+            problems.append(f"the artifact {name} is not one that may hand over a result")
+            continue
+        paths = sorted(glob.glob(os.path.join(glob.escape(work), "results", name, "*.json")))
         if not paths:
-            problems.append(f"the scan {name} holds no result file")
-        found += [(f"of the scan {name}", path) for path in paths]
+            problems.append(f"the artifact {name} holds no result file")
+        found += [(name, path) for path in paths]
     return found
 
 
+def refusal(artifact, result, own):
+    """Why a result from another job is not merged, or None. The words hold
+    nothing from the file."""
+    scanner = FROM_ANOTHER_JOB[artifact]
+    if (result["scanner"] != scanner or result["base"] is not None
+            or result["compare"] != "baseline"):
+        return (f"the artifact {artifact} may only hand over a result of the scanner {scanner} "
+                "that has no base and is compared with the baseline, so it is not read")
+    if scanner in own:
+        return (f"the artifact {artifact} holds a result of a scanner that ran in this job, "
+                "so it is not read")
+    return None
+
+
 def read_scans(work, names, snapshot, problems):
-    scans = {}
-    for what, path in result_files(work, names, problems):
+    scans, own = {}, set()
+    for artifact, path in result_files(work, names, problems):
         try:
             result = read_result(path)
         except (OSError, ValueError, KeyError, TypeError):
+            what = f"of the artifact {artifact}" if artifact else "of a scan of this job"
             problems.append(f"the result {what} cannot be read")
             continue
+        # Refused before it is merged: a list under "base" of another scanner
+        # would make a new finding look old.
+        if artifact is None:
+            own.add(result["scanner"])
+        else:
+            refused = refusal(artifact, result, own)
+            if refused:
+                problems.append(refused)
+                continue
         scan = scans.setdefault(result["scanner"], {
             "covers": set(), "examined": [], "excluded": set(), "head": {},
-            "base": Counter(), "has_base": True, "compare": "base"})
+            "base": Counter(), "has_base": True, "compare": "base",
+            "other_job": artifact is not None})
         scan["covers"].add(result["covers"])
         scan["examined"] += result["head"]["examined"]
         scan["excluded"] |= set(result["excluded"])
@@ -312,6 +349,41 @@ def judge(scans, entries, baseline, snapshot, today):
                                    r["item"]["rule"], r["item"]["line"], r["item"]["package"],
                                    r["scanner"], r["item"]["key"]))
     return rows, totals
+
+
+# --- what was made next to the change -------------------------------------
+
+LISTED_FILES = 20
+
+
+def steers_the_build(path):
+    """Whether a file runs, or decides what runs, while the change is built."""
+    name = posixpath.basename(path)
+    return (name.endswith((".pbxproj", ".xcscheme", ".xcconfig", ".sh")) or name == "Podfile"
+            or path.startswith(".github/"))
+
+
+def about_other_jobs(scans, changed, snapshot):
+    """What has to be said when a result comes from a job that runs code of the
+    change. No digest helps against that code."""
+    names = sorted(name for name, scan in scans.items() if scan["other_job"])
+    if not names:
+        return []
+    lines = [f"The result of {', '.join(names)} was made in the job that builds the change, "
+             "so the build of the change could have altered it."]
+    if snapshot:
+        return lines
+    if changed is None:
+        lines.append("The list of changed files is cut off or cannot be read, so it cannot be told "
+                     "whether the change touches what runs during the analysis.")
+        return lines
+    touched = sorted({path for path in changed if steers_the_build(path)})
+    if touched:
+        more = len(touched) - LISTED_FILES
+        lines.append("The change touches these files, which run, or decide what runs, while the "
+                     "analyzer works: " + ", ".join(path[:200] for path in touched[:LISTED_FILES])
+                     + (f" and {more} more" if more > 0 else ""))
+    return lines
 
 
 # --- writing --------------------------------------------------------------
@@ -563,9 +635,14 @@ def main(work):
     asked = f"{md(secret['commits'])} commits scanned" if secret["commits"] else "see below"
     header.append(f"| Secrets: GitGuardian | {asked} | - | - | - |")
 
-    manifests = sum(1 for s in scans.values() for e in s["examined"] if e["unit"] == "packages")
+    # Only the scans of this job can say which dependencies were examined.
+    manifests = sum(1 for s in scans.values() if not s["other_job"]
+                    for e in s["examined"] if e["unit"] == "packages")
     header += ["", f"Dependency manifests: {manifests}", "",
                f"Secrets: {md(secret['detail'])}" + (f" {secret['url']}" if secret["url"] else "")]
+    about = about_other_jobs(scans, context["changed_files"], snapshot)
+    for line in about:
+        header += ["", md(line)]
     excluded = sorted({e for s in scans.values() for e in s["excluded"]})
     if excluded:
         header.append(f"Excluded: {md(', '.join(excluded))}")
@@ -647,7 +724,7 @@ def main(work):
             item = row["item"]
             print(plain(f"{status} {item['severity']} {item['rule']} {item['path']}:{item['line']} "
                         f"{item['package']} (x{row['count']}): {item['title']}"))
-    for line in failures + sorted(warnings) + accept_rows + baseline_rows:
+    for line in about + failures + sorted(warnings) + accept_rows + baseline_rows:
         print(plain(line))
     print(plain(f"Secrets: {secret['detail']} {secret['url']}"))
     print(f"::{token}::")

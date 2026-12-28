@@ -131,11 +131,10 @@ for scan in ${scans[@]+"${scans[@]}"}; do
     else
       problem "the result of the scan ${name} is missing"
     fi
-  elif limited 120 gh run download "$GITHUB_RUN_ID" --repo "$repo" \
-    --name "${name}" --dir "$work/results/${name}"; then
+  elif why="$(bash "$here/fetch-artifact.sh" "$name" "$work/results/${name}")"; then
     echo "$name" >>"$work/names"
   else
-    problem "the result of the scan ${name} cannot be downloaded"
+    problem "${why:-the artifact ${name} cannot be fetched}"
   fi
 done
 
