@@ -1144,6 +1144,52 @@ assert "for both sides" test "$(cat "${TMP}/run/seen/zizmor-base.config" 2>/dev/
 assert "and named in what is left out" is .excluded '["the .github/zizmor.yml of the repository replaces the shared zizmor settings"]'
 assert "what it ignores is not listed" is .head.findings '[]'
 
+# The settings that judge a change are the ones it is compared with.
+# changed_settings CONTENT: the pull request leaves .github/zizmor.yml so; with no
+# CONTENT it removes it.
+changed_settings() {
+  in_repo checkout -q -b change
+  if [ -n "$1" ]; then
+    write .github/zizmor.yml "$1"
+  else
+    rm "${REPO}/.github/zizmor.yml"
+  fi
+  commit change
+  head_of_pr="$(in_repo rev-parse HEAD)"
+  in_repo checkout -q main
+  in_repo merge -q --no-ff change -m merge
+}
+used() {
+  cat "${TMP}/run/seen/zizmor-$1.config" 2>/dev/null
+}
+waits='["the change of .github/zizmor.yml counts only once it is in the base"]'
+
+workflow_files
+commit files
+changed_settings 'rules: {}'
+tool_scan zizmor
+assert "a .github/zizmor.yml that the change adds is not used" grep -q -F '"*": hash-pin' "${TMP}/run/seen/zizmor-head.config"
+assert "not on the base either" grep -q -F '"*": hash-pin' "${TMP}/run/seen/zizmor-base.config"
+assert "and the report says that it waits" is .excluded "${waits}"
+
+workflow_files
+write .github/zizmor.yml 'rules: {}'
+commit files
+changed_settings 'rules: {off: 1}'
+tool_scan zizmor
+assert "a change of the file does not judge itself" test "$(used head)" = 'rules: {}'
+assert "the report names the file in use and the change" is .excluded \
+  '["the .github/zizmor.yml of the repository replaces the shared zizmor settings","the change of .github/zizmor.yml counts only once it is in the base"]'
+EVENT=schedule tool_scan zizmor
+assert "a scheduled run takes the file that is there" test "$(used head)" = 'rules: {off: 1}'
+
+workflow_files
+write .github/zizmor.yml 'rules: {}'
+commit files
+changed_settings ''
+tool_scan zizmor
+assert "a removed file still judges the change that removes it" test "$(used head)" = 'rules: {}'
+
 workflow_repo
 ZIZMOR_STATUS=1 tool_scan zizmor
 assert "a file that zizmor could not audit is an error" error "zizmor ended with status 1 on the head"

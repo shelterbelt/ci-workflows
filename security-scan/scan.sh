@@ -609,11 +609,22 @@ ready_shellcheck() {
   have "$SHELLCHECK" shellcheck
 }
 
+# A change must not switch off the audit that judges it, so the settings of the
+# repository are those of what it is compared with. A weekly or manual run
+# compares nothing and takes the ones that are there. Without a base that could
+# be read, the shared ones are used.
+settings_from=()
+if [ "$compared" != 1 ]; then
+  settings_from=(--repo "$work/head")
+elif [ -n "$base_sha" ] && [ -d "$work/base" ]; then
+  settings_from=(--repo "$work/base")
+fi
+
 ready_zizmor() {
   have "$ZIZMOR" zizmor || return 1
   [ -s "$work/zizmor-config/zizmor.yml" ] && return 0
   mkdir -p "$work/zizmor-config" &&
-    python3 -I "$here/collect.py" zizmor-config --repo "$work/head" \
+    python3 -I "$here/collect.py" zizmor-config ${settings_from[@]+"${settings_from[@]}"} \
       --owner "${GITHUB_REPOSITORY%%/*}" --out "$work/zizmor-config/zizmor.yml" ||
     { note "the owner of the repository is not known, so zizmor has no settings"; return 1; }
 }
@@ -705,6 +716,7 @@ scan_named() {
   : >"$errors_file"
   args=(--head-dir "$work/head" --head-targets "$work/targets-$kind-head" --exclude "${EXCLUDE:-}")
   args+=(${lenient[@]+"${lenient[@]}"})
+  [ "$kind" != zizmor ] || [ "${#settings_from[@]}" -eq 0 ] || args+=(--settings-dir "${settings_from[1]}")
   for side in ${sides[@]+"${sides[@]}"}; do
     list="$work/targets-$kind-$side"
     quietly python3 -I "$here/collect.py" targets "$kind" --repo "$work/$side" \
