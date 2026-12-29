@@ -67,13 +67,19 @@ digest="${handed#*$'\t'}"
 # --- the download -----------------------------------------------------------
 
 repo="${GITHUB_REPOSITORY:?}"
-listed="$(limited 60 gh api --paginate \
-  "repos/${repo}/actions/runs/${GITHUB_RUN_ID:?}/artifacts?name=${name}&per_page=100" 2>/dev/null)" ||
-  refuse "the artifacts of this run cannot be listed, so the artifact ${name} is not read"
-# The newest one of this name.
-id="$(printf '%s' "$listed" | jq -s -r --arg name "$name" '
-  [.[].artifacts[] | select(.name == $name and (.expired | not))] | max_by(.id) | .id // empty' 2>/dev/null)" ||
-  refuse "the artifacts of this run cannot be listed, so the artifact ${name} is not read"
+# The digest says that the job uploaded it, and GitHub can take a moment to list
+# it, so a few seconds are given.
+for attempt in 1 2 3 4 5 6; do
+  listed="$(limited 60 gh api --paginate \
+    "repos/${repo}/actions/runs/${GITHUB_RUN_ID:?}/artifacts?name=${name}&per_page=100" 2>/dev/null)" ||
+    refuse "the artifacts of this run cannot be listed, so the artifact ${name} is not read"
+  # The newest one of this name.
+  id="$(printf '%s' "$listed" | jq -s -r --arg name "$name" '
+    [.[].artifacts[] | select(.name == $name and (.expired | not))] | max_by(.id) | .id // empty' 2>/dev/null)" ||
+    refuse "the artifacts of this run cannot be listed, so the artifact ${name} is not read"
+  [ -z "$id" ] || break
+  [ "$attempt" = 6 ] || sleep 5
+done
 [[ "$id" =~ ^[0-9]+$ ]] ||
   refuse "there is no artifact ${name} in this run, although the job ${job} handed over a digest"
 
