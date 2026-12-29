@@ -209,7 +209,14 @@ case "${EVENT:-}/${REF_TYPE:-}" in
     [ "$second" != "${PR_HEAD_SHA:-}" ] || base="$first"
     ;;
   push/*) base="$push_start" ;;
-  schedule/* | workflow_dispatch/*) kind=snapshot ;;
+  schedule/*) kind=snapshot ;;
+  workflow_dispatch/*)
+    # A snapshot asks no GitGuardian and takes the branch's own baseline, so on
+    # another branch its check must not stand in for the one of a pull request.
+    kind=snapshot
+    [ "${REF_TYPE:-}/${REF_NAME:-}" = "branch/${DEFAULT_BRANCH:-}" ] ||
+      problem "a run started by hand off the default branch does not judge a change"
+    ;;
   *) problem "the event ${EVENT:-} is not supported" ;;
 esac
 

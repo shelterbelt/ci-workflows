@@ -630,6 +630,10 @@ For the first baseline, start `ci.yml` by hand, download the artifact
 `baseline-candidate` of that run, read each finding, and commit it through a pull
 request. CodeQL findings appear in it as alert numbers only.
 
+A run started by hand asks no GitGuardian and judges against the baseline of its
+own branch. Off the default branch it is therefore always red, so that it cannot
+stand in for the check of a pull request; it still uploads `baseline-candidate`.
+
 A repository that scans also has `.github/workflows/security.yml`, which runs
 the same jobs once a week and by hand, without `security-comment` and without a `ci-ok`.
 

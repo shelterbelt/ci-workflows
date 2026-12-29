@@ -812,6 +812,19 @@ done
 assert "GitGuardian is not asked outside pull requests and pushes" not_called check-runs
 assert "the report says where secrets are checked" summary "Secrets are not checked by this run"
 
+# A manual run on another branch asks no GitGuardian and trusts the baseline of
+# that branch, so its check must not turn the head of a pull request green.
+for ref in "branch feature" "tag main" "tag v1.0.0"; do
+  fresh
+  results "${HIGH}" null
+  baseline "${M}" "${KEY}"
+  REF_TYPE="${ref%% *}" REF_NAME="${ref#* }" schedule workflow_dispatch
+  assert "a manual run on the ${ref} is red" red_with "1 problems"
+  assert "a manual run on the ${ref}: the report says why" summary "does not judge a change"
+  assert "a manual run on the ${ref}: the baseline candidate is still handed over" \
+    grep -q '^candidate=' "${TMP}/run/output"
+done
+
 # --- what is missing or broken --------------------------------------------
 
 section "missing and broken results"
