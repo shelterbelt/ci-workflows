@@ -882,6 +882,10 @@ gh run rerun "$RUN" --failed -R "$R"
 - The temporary pull request also starts the repository's pull request workflows.
   Cancel them to save minutes: `gh run list -R "$R" --branch scan/head`, then
   `gh run cancel <id>`.
+- If `START` comes out empty, the job could not tell where to judge from, and the
+  report says why. Put that right first: for a passing fault of GitHub, run the
+  failed jobs again; a missing `actions: read` needs a change to the workflow, and
+  the run of that push is then the one to take.
 - A push that created the branch or rewrote it (a force-push) stays red. The next
   push is judged from the last pass that is still in the history, so what a
   rewrite brought in is asked about again.
