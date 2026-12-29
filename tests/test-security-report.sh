@@ -399,6 +399,12 @@ fresh() {
   results '' ''
 }
 
+# from [START] [PASSED] [ERROR]: what security-scan says about where a push is
+# judged from.
+from() {
+  printf 'start=%s\npassed=%s\nerror=%s\n' "${1-${P}}" "${2-true}" "${3-}" >"${RES}/push-start"
+}
+
 # pushed [TOTAL]: a push of the commits C and M onto P, each from a merged pull
 # request whose head GitGuardian passed.
 pushed() {
@@ -410,6 +416,7 @@ pushed() {
     put "compare/${P}...${M}.json"
   accept "${P}"
   baseline "${P}"
+  from
   pulls "${C}" "$(pull)"
   pulls "${M}" "$(pull)"
 }
@@ -1043,8 +1050,6 @@ assert "a cut-off list of commits is red" red
 
 for before in "${ZERO}" ''; do
   pushed
-  git_parents="$(jq -n --arg p "${P}" '{parents: [{sha: $p}]}')"
-  put "git/commits/${M}.json" <<<"${git_parents}"
   BEFORE="${before}" push
   assert "a push with an unknown start is red: '${before:0:8}'" red
   assert "and does not wait for what cannot come: '${before:0:8}'" not_called "sleep 10"
@@ -1052,7 +1057,14 @@ done
 
 pushed
 EVENT=push REF_TYPE=tag REF_NAME=v1.0.0 report
-assert "a tag is judged by its commit" green
+assert "a tag is judged from where the job last passed, like a push" green
+
+fresh
+from "${M}" true
+jq -n '{status: "identical", total_commits: 0, files: [], commits: []}' | put "compare/${M}...${M}.json"
+EVENT=push REF_TYPE=tag REF_NAME=v1.0.0 report
+assert "a tag on a commit that passed is green" green
+assert "without asking about pull requests" not_called "/pulls"
 
 section "GitGuardian on a push without a pull request"
 
@@ -1075,6 +1087,177 @@ runs "${M}" "$(run 3 failure)"
 push
 assert "a failed run on the commit is red" red_with "GitGuardian did not report success"
 assert "with its link" summary "https://example.invalid/runs/3"
+
+section "a push is judged from where the job last passed"
+
+# carried: C went to main without a pull request and its run was red. The push
+# that follows is M, from a merged pull request: the start stays at P.
+carried() {
+  pushed
+  pulls "${C}"
+  jq -n --arg c "${C}" --arg m "${M}" --argjson f "$(files package-lock.json)" \
+    '{status: "ahead", total_commits: 1, files: $f, commits: [{sha: $m, parents: [{sha: $c}]}]}' |
+    put "compare/${C}...${M}.json"
+}
+
+carried
+BEFORE="${C}" push
+assert "the red of a direct push carries to the next push" red_with "pushed without a pull request"
+assert "the message names the start" summary "commits since ${P}"
+assert "the commits from the start are asked for" called "compare/${P}...${M}"
+assert "an older commit is waited for a shorter time" test "$(grep -c '^sleep' "${TMP}/run/calls")" -eq 5
+
+carried
+BEFORE="${C}" push
+pushed
+push
+assert "once its own commits are covered it is green" green
+assert "and it says from where" summary "Every commit since ${P}"
+
+direct
+push
+assert "a commit of this push is waited for the whole time" test "$(grep -c '^sleep' "${TMP}/run/calls")" -eq 29
+
+carried
+runs "${M}" "$(run 3 success 2)"
+BEFORE="${C}" push
+assert "GitGuardian's success for all commits since the start clears it" green
+
+carried
+runs "${M}" "$(run 3 success 1)"
+BEFORE="${C}" push
+assert "a success for the commits of this push alone does not" red
+
+carried
+from "${C}" true
+BEFORE="${C}" push
+assert "a start after the direct push, where the job passed since, is green" green
+
+section "what is compared with is that start too"
+
+carried
+baseline "${P}"
+baseline "${M}" "${KEY}"
+results "$(finding high CVE-1)" ''
+BEFORE="${C}" push
+assert "a baseline entry is proven against the start, not the commit before" red_with "without proof"
+assert "and the files of that commit are read" called "contents/.github/security-baseline.json?ref=${P}"
+assert "not those of the commit before the push" not_called "?ref=${C}"
+
+section "no earlier push passed"
+
+pushed
+from "${P}" false
+runs "${M}"
+push
+assert "merged pull requests alone do not pass then" red_with "pushed without a pull request"
+assert "the message says why" summary "No earlier push passed this job"
+assert "and from where GitGuardian has to scan" summary "commits since ${P}"
+assert "without asking about pull requests" not_called "/pulls"
+assert "and without waiting for what cannot come" not_called "sleep"
+
+pushed
+from "${P}" false
+runs "${M}" "$(run 3 success 2)"
+push
+assert "GitGuardian's own success for the commit passes" green
+
+pushed
+from "${P}" false
+runs "${M}" "$(run 3 success 1)"
+push
+assert "not when it scanned too few commits" red
+
+pushed
+from "${P}" false
+runs "${M}" "$(run 3 '' 2 in_progress)"
+push
+assert "a result that is still coming is waited for" test "$(grep -c '^sleep' "${TMP}/run/calls")" -eq 29
+assert "and is red when it does not come" red
+
+pushed
+from '' false
+push
+assert "with no start at all it is red" red_with "pushed without a pull request"
+
+section "a start that cannot be told"
+
+pushed
+from '' false "where this push is judged from cannot be told: actions: read is missing"
+push
+assert "a start that the scan could not tell is red" red
+assert "and the report says why" summary "actions: read is missing"
+assert "and no pull request can stand in" not_called "/pulls"
+
+pushed
+from "${P}" true "something went wrong"
+push
+assert "an error is red even with a start" red
+assert "and is named" summary "something went wrong"
+
+pushed
+rm "${RES}/push-start"
+push
+assert "a scan that says nothing about the start is red" red
+assert "and the report says so" summary "did not say where this push is judged from"
+
+pushed
+from 'not-a-commit' true
+push
+assert "a start that is no commit is not used" red
+assert "there is nothing to compare with then" summary "what the change is compared with cannot be determined"
+
+pushed
+rm "${API}/compare/${P}...${M}.json"
+BEFORE="${C}" push
+assert "commits since the start that cannot be listed are red" red
+
+section "force-push and many commits"
+
+pushed
+jq -n '{status: "diverged", total_commits: 2, files: [], commits: []}' | put "compare/${C}...${M}.json"
+BEFORE="${C}" push
+assert "a force-push stays red, also with every commit covered" red_with "pushed without a pull request"
+assert "and says what it was" summary "created or rewrote the branch"
+
+carried
+jq -n --arg m "${M}" --arg c "${C}" --argjson f "$(files package-lock.json)" \
+  '{status: "ahead", total_commits: 400, files: $f, commits: [{sha: $m, parents: [{sha: $c}]}]}' |
+  put "compare/${P}...${M}.json"
+BEFORE="${C}" push
+assert "more commits since the last pass than GitHub lists are red" red
+runs "${M}" "$(run 3 success 400)"
+BEFORE="${C}" push
+assert "until GitGuardian has scanned them all" green
+
+section "the newest GitGuardian result of a commit counts"
+
+# A re-run of an old check run ends as neutral.
+direct
+runs "${M}" "$(run 3 failure)" "$(run 8 neutral)"
+push
+assert "a neutral re-run after a failure is red" red_with "GitGuardian did not report success"
+
+direct
+runs "${M}" "$(run 8 neutral)" "$(run 9 success 2)" "$(run 3 failure)"
+push
+assert "a later success, as of a temporary pull request, clears both" green
+
+direct
+runs "${M}" "$(run 3 success 2)" "$(run 8 neutral)"
+push
+assert "a neutral result after a success is red" red
+
+pushed
+runs "${H}" "$(run 3 failure)" "$(run 8 neutral)"
+push
+assert "the head of a merged pull request with a neutral newest result is red" red_with "GitGuardian did not report success"
+
+carried
+runs "${H}" "$(run 3 failure)"
+runs "${M}" "$(run 9 success 2)"
+BEFORE="${C}" push
+assert "a success for all commits since the start clears a failed pull request too" green
 
 # --- order, escaping and size ---------------------------------------------
 

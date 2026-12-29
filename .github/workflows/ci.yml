@@ -143,7 +143,7 @@ jobs:
           ONLY: maven-packages
           EVENT: push
           REF_TYPE: branch
-        run: BEFORE="$(git rev-parse HEAD~1)" bash "$GITHUB_WORKSPACE/security-scan/scan.sh"
+        run: PUSH_START="$(git rev-parse HEAD~1)" bash "$GITHUB_WORKSPACE/security-scan/scan.sh"
       # Not under the name security-maven: that name is for a file that a
       # verdict reads, and no verdict reads this one.
       - name: Upload the POM files
@@ -175,7 +175,7 @@ jobs:
           # scan: the commit that is checked out, compared with the one before.
           scan() {
             : >"$RUNNER_TEMP/scan-output"
-            BEFORE="$(git rev-parse HEAD~1)" GITHUB_OUTPUT="$RUNNER_TEMP/scan-output" \
+            PUSH_START="$(git rev-parse HEAD~1)" GITHUB_OUTPUT="$RUNNER_TEMP/scan-output" \
               bash "$GITHUB_WORKSPACE/security-scan/scan.sh"
             results="$(sed -n 's/^results=//p' "$RUNNER_TEMP/scan-output")"
           }
@@ -257,6 +257,9 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: read
+      # Reads the earlier runs of this workflow: a push is judged from the last
+      # one whose job security passed.
+      actions: read
       checks: read
       pull-requests: read
       # Without it GitHub refuses the list of CodeQL's analyses and alerts.

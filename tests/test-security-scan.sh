@@ -473,7 +473,8 @@ scan() {
         REPORTS="${TMP}/run/reports" SEEN="${TMP}/run/seen" SUM="${SUM:-${SHA256}}" \
         RUNNER_TEMP="${TMP}/run/temp" GITHUB_OUTPUT="${TMP}/run/output" \
         EVENT="${EVENT:-pull_request}" REF_TYPE="${REF_TYPE:-branch}" \
-        BEFORE="${BEFORE:-}" PR_HEAD_SHA="${PR_HEAD_SHA-${head_of_pr:-}}" \
+        PUSH_START="${PUSH_START:-}" PUSH_PASSED="${PUSH_PASSED:-}" PUSH_ERROR="${PUSH_ERROR:-}" \
+        PR_HEAD_SHA="${PR_HEAD_SHA-${head_of_pr:-}}" \
         CODE_RULES="${CODE_RULES-false}" EXCLUDE="${EXCLUDE:-}" \
         ONLY="${ONLY:-}" PYTHON_VERSION="${PYTHON_VERSION:-}" TFVARS="${TFVARS:-}" \
         MAVEN_PACKAGES="${MAVEN_PACKAGES:-}" MAVEN_FILES_HOME="${MAVEN_FILES_HOME:-}" \
@@ -659,32 +660,59 @@ PR_HEAD_SHA=1234567890123456789012345678901234567890 scan
 assert "a checkout that is not the merge of the head has no base" error "not the merge commit"
 assert "and the base is null" is .base null
 
+# handed NAME: a line of the file that tells security-report where the push is
+# judged from.
+handed() {
+  sed -n "s/^$1=//p" "${results}/push-start"
+}
+
 fresh
-before="$(in_repo rev-parse HEAD)"
+start="$(in_repo rev-parse HEAD)"
 write version.txt one
 commit one
 write version.txt two
 commit two
-EVENT=push BEFORE="${before}" scan
-assert "a push compares with the commit before the push" seen base/version.txt base
+EVENT=push PUSH_START="${start}" PUSH_PASSED=true scan
+assert "a push compares with where it is judged from, not with the commit before it" seen base/version.txt base
+assert "and security-report is told that commit" test "$(handed start)" = "${start}"
+assert "and that the job passed there" test "$(handed passed)" = true
+
+for start in '' 1234567890123456789012345678901234567890; do
+  fresh
+  write version.txt one
+  commit one
+  EVENT=push PUSH_START="${start}" PUSH_PASSED=true scan
+  assert "a push without a usable start has no base: '${start:0:8}'" error "base cannot be determined"
+  assert "and the base is null: '${start:0:8}'" is .base null
+  assert "and security-report is given no start: '${start:0:8}'" test "$(handed start)$(handed passed)" = false
+done
 
 fresh
 write version.txt one
 commit one
-write version.txt two
-commit two
-EVENT=push BEFORE=1234567890123456789012345678901234567890 scan
-assert "a push with an unknown start compares with the first parent" seen base/version.txt one
+in_repo checkout -q -b other HEAD~1
+write version.txt other
+commit other
+start="$(in_repo rev-parse HEAD)"
+in_repo checkout -q main
+EVENT=push PUSH_START="${start}" PUSH_PASSED=true scan
+assert "a start that is not in the history of the commit is not used" error "base cannot be determined"
 
 fresh
+EVENT=push PUSH_ERROR="the runs cannot be listed" scan
+assert "why the start cannot be told is an error of the scan" error "the runs cannot be listed"
+assert "and security-report is told why" test "$(handed error)" = "the runs cannot be listed"
+
+fresh
+start="$(in_repo rev-parse HEAD)"
 write version.txt one
 commit one
-EVENT=push REF_TYPE=tag scan
-assert "a tag compares with the first parent" seen base/version.txt base
+EVENT=push REF_TYPE=tag PUSH_START="${start}" PUSH_PASSED=true scan
+assert "a tag compares with where it is judged from too" seen base/version.txt base
 
 fresh
-EVENT=push scan
-assert "a commit without a parent has no base and says so" error "base cannot be determined"
+scan
+assert "outside a push nothing is said about a start" test ! -e "${results}/push-start"
 
 for event in schedule workflow_dispatch; do
   fresh
@@ -1491,7 +1519,7 @@ bad() {
     write "$2" "$3"
     commit bad
   fi
-  EVENT=push TFVARS="$2" scan
+  EVENT=push PUSH_START="$(in_repo rev-parse HEAD~1)" TFVARS="$2" scan
   assert "$1" error "$4"
   assert "and Trivy does not get it" not_called "--tf-vars"
 }
@@ -1507,7 +1535,7 @@ bad "a file that is not JSON is an error" v.json 'no' "cannot be read"
 variables_repo
 write v.json '{"key_pair_name": "made-up", "ssh_cidrs": [], "static_ip_name": "x"}'
 commit names
-EVENT=push TFVARS=v.json scan
+EVENT=push PUSH_START="$(in_repo rev-parse HEAD~1)" TFVARS=v.json scan
 assert "names of keys and addresses are no secrets" no_errors
 
 # --- Objective-C and Swift ------------------------------------------------
@@ -1747,12 +1775,11 @@ scan
 assert "without saying that a review is expected, none is no error" no_errors
 
 fresh
-EVENT=push BEFORE="$(in_repo rev-parse HEAD)"
+start="$(in_repo rev-parse HEAD)"
 write version.txt pushed
 commit pushed
-EVENT=push BEFORE="${BEFORE}" reviewed ''
+EVENT=push PUSH_START="${start}" reviewed ''
 assert "a run that is not a pull request has no review and no error" no_errors
-BEFORE=''
 
 fresh
 reviewed_output='not a list'
@@ -1770,6 +1797,23 @@ merged
 DEPENDENCY_REVIEW_EXPECTED=yes scan
 assert "dependency-review-expected must be true or false" test "${status}" -ne 0
 assert "and the message says so" logged "dependency-review-expected must be true or false"
+
+section "the Maven packages of a push"
+
+# A change of the pom.xml since the job last passed, and a commit after it.
+fresh
+write engine/pom.xml "$(pom a)"
+commit poms
+start="$(in_repo rev-parse HEAD)"
+write engine/pom.xml "$(pom b)"
+commit changed
+write version.txt after
+commit after
+EVENT=push PUSH_START="${start}" PUSH_PASSED=true maven_job
+assert "they are resolved for the head and for where the push is judged from" \
+  test "${status}-$(grep -c '^mvn-side base' "${TMP}/run/calls")" = 0-1
+EVENT=push PUSH_ERROR="the runs cannot be listed" maven_job
+assert "without a start the job fails" test "${status}" -ne 0
 
 # --- the action -----------------------------------------------------------
 
@@ -1793,8 +1837,9 @@ assert "no scan result is uploaded: the only upload is of the Maven files" test 
 assert "it is security-maven" in_step upload "name: security-maven"
 assert "and happens only in the run for the Maven packages" in_step upload "if: inputs.only == 'maven-packages'"
 assert "its digest is the output digest" grep -q -F 'value: ${{ steps.upload.outputs.artifact-digest }}' "${ACTION}"
-assert "the token is given to one step" test "$(grep -c -F 'GH_TOKEN' "${ACTION}")" -eq 1
+assert "the token is given to two steps" test "$(grep -c -F 'GH_TOKEN' "${ACTION}")" -eq 2
 assert "the one that fetches the files" in_step maven 'GH_TOKEN: ${{ inputs.github-token }}'
+assert "and the one that asks about the earlier pushes" in_step push 'GH_TOKEN: ${{ inputs.github-token }}'
 assert "not the one that runs the scanners" test -z "$(step scan | grep -i token)"
 assert "every new input reaches a script through env" test \
   "$(grep -c -E '(ONLY|PYTHON_VERSION|TFVARS|MAVEN_PACKAGES): \$\{\{ inputs\.(only|python-version|tfvars|maven-packages) \}\}' "${ACTION}")" -eq 4

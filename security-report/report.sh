@@ -8,7 +8,9 @@
 # of its own.
 #
 # RESULTS        Folder with the result files of the scans that ran in this job:
-#                the output "results" of security-scan.
+#                the output "results" of security-scan. On a push it also holds
+#                the file push-start, which says from which commit the push is
+#                judged: the last one whose push job passed.
 # ARTIFACTS      Space-separated names of result files that come from other jobs;
 #                may be empty. name:output may be missing only when the job
 #                "changes" succeeded and wrote exactly "false" to that output.
@@ -155,6 +157,32 @@ if [ "$needs_read" = true ]; then
   [ -z "$refused" ] || while IFS= read -r line; do problem "$line"; done <<<"$refused"
 fi
 
+# --- where a push is judged from ------------------------------------------
+
+is_commit() {
+  [[ "$1" =~ ^[0-9a-f]{40}$ ]] && [[ ! "$1" =~ ^0+$ ]]
+}
+
+# The newest commit whose push job passed, as security-scan found it: what a red
+# push brought in is then judged again, until it is dealt with. push_passed is
+# false when there is no such commit.
+push_start=''
+push_passed=false
+push_error=''
+if [ "${EVENT:-}" = push ]; then
+  handed="${RESULTS:-}/push-start"
+  if [ -f "$handed" ]; then
+    push_start="$(sed -n 's/^start=//p' "$handed")" || push_start=''
+    push_passed="$(sed -n 's/^passed=//p' "$handed")" || push_passed=false
+    push_error="$(sed -n 's/^error=//p' "$handed")" || push_error='where this push is judged from cannot be read'
+  else
+    push_error='the scan did not say where this push is judged from'
+  fi
+  is_commit "$push_start" || push_start=''
+  [ "$push_passed" = true ] && [ -n "$push_start" ] || push_passed=false
+  [ -z "$push_error" ] || problem "$push_error"
+fi
+
 # --- what the change is compared with -------------------------------------
 
 base=''
@@ -162,16 +190,6 @@ kind=change
 
 parents() {
   api "repos/${repo}/git/commits/${sha}" --jq '.parents[].sha'
-}
-
-first_parent() {
-  local listed
-  listed="$(parents)" || return 1
-  printf '%s' "${listed%%$'\n'*}"
-}
-
-is_commit() {
-  [[ "$1" =~ ^[0-9a-f]{40}$ ]] && [[ ! "$1" =~ ^0+$ ]]
 }
 
 # The same base that security-scan takes.
@@ -182,16 +200,7 @@ case "${EVENT:-}/${REF_TYPE:-}" in
     second="${listed#*$'\n'}"
     [ "$second" != "${PR_HEAD_SHA:-}" ] || base="$first"
     ;;
-  push/branch)
-    if is_commit "${BEFORE:-}"; then
-      status="$(api "repos/${repo}/compare/${BEFORE}...${sha}?per_page=1" --jq .status)" || status=''
-      case "$status" in
-        ahead | identical) base="$BEFORE" ;;
-      esac
-    fi
-    [ -n "$base" ] || base="$(first_parent)" || base=''
-    ;;
-  push/tag) base="$(first_parent)" || base='' ;;
+  push/*) base="$push_start" ;;
   schedule/* | workflow_dispatch/*) kind=snapshot ;;
   *) problem "the event ${EVENT:-} is not supported" ;;
 esac
@@ -300,23 +309,29 @@ judge_pull_request() {
   fi
 }
 
-# The commits of a push, along the first parents from the pushed commit back to
-# where the branch was. Sets push_count, and push_commits only when the list of
-# GitHub is complete.
+# The commits that are judged: from push_start, where the job last passed, to the
+# pushed one. Sets push_count, empty when they cannot be told; push_commits, their
+# chain along the first parents, only when the list of GitHub is complete; and
+# this_push, the commits of this push alone.
 read_push() {
   push_count=''
   push_commits=''
-  if [ "${REF_TYPE:-}" = tag ]; then
-    # A tag is judged by its commit.
-    push_count=1
-    push_commits="$sha"
-    return
+  this_push="$sha"
+  local compared=''
+  if [ "${REF_TYPE:-}" != tag ]; then
+    # A push that created the branch or rewrote it is not judged.
+    is_commit "${BEFORE:-}" || return 0
+    compared="$(api "repos/${repo}/compare/${BEFORE}...${sha}")" || return 0
+    this_push="$(printf '%s' "$compared" | jq -r 'select(.status == "ahead") | .commits[].sha')" ||
+      this_push=''
+    [ -n "$this_push" ] || return 0
   fi
-  is_commit "${BEFORE:-}" || return 0
-  local compared
-  compared="$(api "repos/${repo}/compare/${BEFORE}...${sha}")" || return 0
-  push_count="$(printf '%s' "$compared" | jq -r 'select(.status == "ahead") | .total_commits')" ||
-    push_count=''
+  [ -n "$push_start" ] || return 0
+  if [ "$push_start" != "${BEFORE:-}" ]; then
+    compared="$(api "repos/${repo}/compare/${push_start}...${sha}")" || return 0
+  fi
+  push_count="$(printf '%s' "$compared" |
+    jq -r 'select(.status == "ahead" or .status == "identical") | .total_commits')" || push_count=''
   push_commits="$(printf '%s' "$compared" | jq -r --arg head "$sha" '
     select(.status == "ahead" and (.commits | length) == .total_commits)
     | (.commits | map({(.sha): (.parents[0].sha // "")}) | add) as $parent
@@ -343,12 +358,13 @@ from_pull_request() {
   return 2
 }
 
-# A push passes when every commit of it came through a merged pull request that
-# GitGuardian passed, or when GitGuardian passed the pushed commit itself and
-# scanned all of the push.
+# A push passes when every commit since the job last passed came through a merged
+# pull request that GitGuardian passed, or when GitGuardian passed the pushed
+# commit itself and scanned as many commits as that. When the job never passed
+# before, only the second counts.
 judge_push() {
   local readme="https://github.com/${repo%%/*}/ci-workflows#a-push-without-a-pull-request"
-  local branch="${REF_NAME:-}" attempt commit found covered=' ' uncovered
+  local branch="${REF_NAME:-}" attempt commit found covered=' ' uncovered since
   [ "${REF_TYPE:-}" != tag ] || branch="${DEFAULT_BRANCH:-}"
   read_push
   for ((attempt = 1; attempt <= TRIES; attempt++)); do
@@ -365,35 +381,60 @@ judge_push() {
       passed "GitGuardian reported success for the pushed commit. ${run_text}"
       return
     fi
-    # With no start there is nothing to count and nothing to walk, so waiting
-    # cannot change the answer.
+    # With nothing to count and nothing to walk, waiting cannot change the answer.
     [ -n "$push_count" ] || break
     uncovered=''
-    for commit in $push_commits; do
-      [[ "$covered" != *" $commit "* ]] || continue
-      found=0
-      from_pull_request "$commit" "$branch" || found=$?
-      if [ "$found" = 2 ]; then
-        refused "GitGuardian did not report success" \
-          "A merged pull request of this push had a GitGuardian result of ${run_conclusion}." "$run_url"
+    if [ "$push_passed" != true ]; then
+      # Only a result for the commit itself can pass: wait only while one comes.
+      case "$run_status" in
+        none | completed) break ;;
+      esac
+    else
+      if [ "$push_count" = 0 ]; then
+        secrets_commits=0
+        passed "The job already passed for this commit."
         return
       fi
-      # One commit without an answer is enough to try again later.
-      if [ "$found" != 0 ]; then
-        uncovered="$commit"
+      for commit in $push_commits; do
+        [[ "$covered" != *" $commit "* ]] || continue
+        found=0
+        from_pull_request "$commit" "$branch" || found=$?
+        if [ "$found" = 2 ]; then
+          refused "GitGuardian did not report success" \
+            "A merged pull request of the commits since ${push_start} had a GitGuardian result of ${run_conclusion}." "$run_url"
+          return
+        fi
+        # One commit without an answer is enough to try again later.
+        if [ "$found" != 0 ]; then
+          uncovered="$commit"
+          break
+        fi
+        covered+="$commit "
+      done
+      if [ -n "$push_commits" ] && [ -z "$uncovered" ]; then
+        secrets_commits="$push_count"
+        passed "Every commit since ${push_start}, where this job last passed, came through a merged pull request whose head GitGuardian passed."
+        return
+      fi
+      # GitHub's record of a commit of this push can lag behind the merge. An
+      # older commit has had its time, so it is not waited for as long.
+      if [ -n "$uncovered" ] && [ "$attempt" -ge 6 ] && ! grep -q -x -F -- "$uncovered" <<<"$this_push"; then
         break
       fi
-      covered+="$commit "
-    done
-    if [ -n "$push_commits" ] && [ -z "$uncovered" ]; then
-      secrets_commits="$push_count"
-      passed "Every commit of the push came through a merged pull request whose head GitGuardian passed."
-      return
     fi
     [ "$attempt" -eq "$TRIES" ] || sleep "$WAIT_SECONDS"
   done
+  if [ -n "$push_error" ]; then
+    since="$push_error."
+  elif [ -z "$push_start" ] || [ -z "$push_count" ]; then
+    since="The push created or rewrote the branch, or what GitHub answered about it was incomplete."
+  elif [ "$push_passed" = true ]; then
+    since="Judged are the commits since ${push_start}, where this job last passed."
+  else
+    since="No earlier push passed this job, so only GitGuardian's own result for the pushed commit counts, for the commits since ${push_start}."
+  fi
   refused "pushed without a pull request, so not checked for secrets" \
-    "Pushed without a pull request, so not checked for secrets (or what GitHub answered about the push was incomplete). See the section 'A push without a pull request':" \
+    "Pushed without a pull request, so not checked for secrets. ${since} See the section 'A push without a pull request':" \
     "$readme"
 }
 

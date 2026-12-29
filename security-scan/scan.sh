@@ -8,7 +8,8 @@
 #
 # EVENT        github.event_name
 # REF_TYPE     github.ref_type
-# BEFORE       github.event.before (pushes only)
+# PUSH_START, PUSH_PASSED, PUSH_ERROR  Pushes only: the outputs of
+#              last-pass.sh, which say from which commit the push is judged.
 # PR_HEAD_SHA  Head commit of the pull request (pull requests only).
 # CODE_RULES   true or false: whether Semgrep reads the code with p/default.
 # EXCLUDE      Files and folders that the code scanners, Semgrep, shellcheck and
@@ -162,19 +163,30 @@ case "${EVENT:-}/${REF_TYPE:-}" in
       note "the base cannot be determined: the checkout is not the merge commit of the pull request's head"
     fi
     ;;
-  push/branch)
-    # The commit before the push, when the push only added to it.
-    if [[ "${BEFORE:-}" =~ ^[0-9a-f]{40}$ ]] && [[ ! "$BEFORE" =~ ^0+$ ]] &&
-      git merge-base --is-ancestor "$BEFORE" HEAD 2>/dev/null; then
-      base_sha="$BEFORE"
+  push/*)
+    # Not the commit before the push: what a red push brought in would then
+    # count as existing. See last-pass.sh.
+    if [ -n "${PUSH_ERROR:-}" ]; then
+      note "$PUSH_ERROR"
+    elif [[ "${PUSH_START:-}" =~ ^[0-9a-f]{40}$ ]] &&
+      git merge-base --is-ancestor "$PUSH_START" HEAD 2>/dev/null; then
+      base_sha="$PUSH_START"
     else
-      first_parent
+      note "the base cannot be determined: where this push is judged from is not known"
     fi
     ;;
-  push/tag) first_parent ;;
   schedule/* | workflow_dispatch/*) compared=0 ;;
   *) note "the event ${EVENT:-} is not supported" ;;
 esac
+
+# security-report judges the push from the same commit. Not a result file: its
+# name does not end in .json.
+if [ "${EVENT:-}" = push ]; then
+  passed=false
+  [ "${PUSH_PASSED:-}" != true ] || [ -z "$base_sha" ] || passed=true
+  printf 'start=%s\npassed=%s\nerror=%s\n' "$base_sha" "$passed" "${PUSH_ERROR:-}" \
+    >"$work/results/push-start" || fail "the start of the push cannot be written"
+fi
 
 # --- the two worktrees ----------------------------------------------------
 

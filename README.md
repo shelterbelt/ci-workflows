@@ -369,9 +369,10 @@ not upload them.
 | mobsfscan | Objective-C and Swift files, for known unsafe patterns |
 | Semgrep `p/default` | Code, with `code-rules: true` only; its secret rules are left out |
 
-A change is compared with the base of the pull request, or with the commit before
-the push. A weekly or manual run compares nothing: `security-report` judges it
-against the baseline.
+A change is compared with the base of the pull request, and a push with the last
+commit where this job passed (see [How a push is judged](#how-a-push-is-judged)).
+A weekly or manual run compares nothing: `security-report` judges it against the
+baseline.
 
 A comment in a file cannot switch a check off: `trivy:ignore`, `nosemgrep`,
 `shellcheck disable=`, `zizmor: ignore` and `mobsf-ignore` have no effect, and
@@ -387,7 +388,7 @@ the shared zizmor settings; the report says so.
 | `only` | no | `maven-packages`: resolve the Maven packages, upload their POM files, and do nothing else |
 | `maven-packages` | when the repository has a `pom.xml` | `security-maven`, the artifact of the job that ran with `only` |
 | `needs` | with `maven-packages` | `${{ toJSON(needs) }}` |
-| `github-token` | no, default the job token | Reads the artifacts of the run, with `maven-packages`. The scanners do not get it |
+| `github-token` | no, default the job token | Reads the artifacts of the run, with `maven-packages`, and on a push the earlier runs of the workflow and their jobs. The scanners do not get it |
 | `tfvars` | no | Tracked JSON file with Terraform variables that switch on resources that are off by default. A key that looks like a secret is refused |
 | `dependency-review` | no | `${{ steps.<id>.outputs.vulnerable-changes }}` of `actions/dependency-review-action` run with `warn-only: true`. Public repositories |
 | `dependency-review-expected` | no, default `false` | `true` turns a pull request red when that output is missing |
@@ -419,6 +420,9 @@ The jobs of a private repository, together with `security-comment` below:
     timeout-minutes: 20
     permissions:
       contents: read
+      # Reads the earlier runs of this workflow: a push is judged from the last
+      # one whose job security passed.
+      actions: read
       checks: read
       pull-requests: read
     outputs:
@@ -450,6 +454,8 @@ resolved in a job of their own, named `maven-packages`, that does nothing else:
     timeout-minutes: 15
     permissions:
       contents: read
+      # On a push, the POM files are resolved for where the job security judges it from.
+      actions: read
     outputs:
       security-maven: ${{ steps.resolve.outputs.digest }}
     steps:
@@ -467,8 +473,8 @@ resolved in a job of their own, named `maven-packages`, that does nothing else:
           only: maven-packages
 ```
 
-The job `security` then has `needs: [maven-packages]`,
-`if: ${{ !cancelled() }}` and `actions: read`, gives `security-scan` the inputs
+The job `security` then has `needs: [maven-packages]` and
+`if: ${{ !cancelled() }}`, gives `security-scan` the inputs
 `maven-packages: security-maven` and `needs: ${{ toJSON(needs) }}`, and gives
 `security-report` the same `needs`.
 
@@ -509,10 +515,35 @@ it).
 |---|---|
 | `comment-digest` | On a pull request, the digest of the text of the comment. Declare it as the job output `security-comment` |
 
-Permissions: `contents: read`, `checks: read`, `pull-requests: read`;
-`actions: read` when a file comes from another job; `security-events: read` with
-`codeql-languages`. The GitGuardian app must be installed on the repository: its
-check is how secrets are judged.
+Permissions: `contents: read`, `actions: read`, `checks: read`,
+`pull-requests: read`; `security-events: read` with `codeql-languages`. The
+GitGuardian app must be installed on the repository: its check is how secrets are
+judged. The newest result of a commit counts, and only `success` passes.
+
+### How a push is judged
+
+A red push must not be forgotten by the next one. So a push is not judged over its
+own commits only, but from the newest commit in its history for which the job
+`security` passed in a push run of the same workflow on the default branch: the
+commits since then are asked about their pull requests, and code, dependency and
+settings findings are new when that commit does not have them. A manual or weekly
+run, a pull request run, another branch and another workflow do not count.
+
+This needs:
+
+- `actions: read` on the job, and on `maven-packages` where there is one.
+  Without it every push is red.
+- The job named `security`, without a `name:`, because it is found by its id.
+- At least one earlier pass that GitHub still has. A new repository has none, and
+  GitHub deletes runs after the retention period of the repository (Settings,
+  Actions, General; 90 days unless changed), so a repository without a push for
+  that long has none either. A renamed workflow file has none. The push is then
+  red, and passes only with GitGuardian's own result for the pushed commit, as
+  [below](#a-push-without-a-pull-request).
+
+A push that fails for any reason does not become a start. The next one passes all
+the same when what was wrong is gone and every commit since the start came through
+a pull request that GitGuardian passed.
 
 **What turns the verdict red:**
 
@@ -522,7 +553,8 @@ check is how secrets are judged.
 - a baseline entry that is added without proof
 - a scan that failed, or a file that was not examined
 - a job that `security` needs did not succeed
-- no success from GitGuardian
+- no success from GitGuardian, for a push for any commit since the job last
+  passed
 
 On a pull request and on a push, a finding of Trivy, Semgrep, the own rules,
 shellcheck, zizmor or mobsfscan is new when the commit compared with does not have
@@ -779,12 +811,15 @@ new entry counts only when the finding is already there on the other side of the
 comparison; otherwise the check is red. Use the accept list for anything new.
 **A baseline is never renewed to make a run green.**
 
-**A secret.** Revoke it first, where it was issued. Then mark the incident
-resolved or ignored in the GitGuardian dashboard, re-run GitGuardian's check (the
-dashboard lists its check runs, each with a re-run action), and once that reports
-success, re-run the failed job: `gh run rerun <run> --failed`. Git history is not
-rewritten. A secret that GitHub refused at the push never got there; GitHub
-refuses them in public repositories only.
+**A secret.** Revoke it first, where it was issued. Then close the incident in the
+GitGuardian dashboard (resolved or ignored), and have the commit scanned again
+through a temporary pull request, as under
+[A push without a pull request](#a-push-without-a-pull-request). For a red pull
+request, `START` is its base branch and `SHA` its head commit, and the run to
+re-run is the one of that pull request. **Do not use "Re-run" on GitGuardian's
+check:** an old check cannot be re-run, and it ends as `neutral`, which does not
+pass. Git history is not rewritten. A secret that GitHub refused at the push never
+got there; GitHub refuses them in public repositories only.
 
 **"pushed without a pull request, so not checked for secrets".** See
 [A push without a pull request](#a-push-without-a-pull-request).
@@ -806,33 +841,36 @@ that re-run the whole run.
 
 GitGuardian gives a result for pull requests, not for commits pushed straight to a
 branch. Such a push is red with "pushed without a pull request, so not checked for
-secrets", also when it is harmless, after some five minutes of waiting. It passes
-only when GitGuardian has passed the pushed commit itself for all commits of the
-push, or each of them came through a merged pull request that it passed. Changes
-through a pull request have no extra step.
+secrets", also when it is harmless, after some five minutes of waiting. **So is
+every later push**, until the commit is dealt with: each is judged from the last
+pass ([How a push is judged](#how-a-push-is-judged)). A push passes only when
+GitGuardian has passed the pushed commit itself for all commits since then, or
+each of them came through a merged pull request that it passed. Changes through a
+pull request have no extra step.
 
 To get a result, put the same commits through a temporary pull request, let
-GitGuardian check it, close it **without merging**, and re-run the failed jobs. In
-a clone of the repository:
+GitGuardian check it, close it **without merging**, and re-run the failed jobs.
+Take the newest red run: one result covers every commit since the start, and the
+older runs stay red in the list. In a clone of the repository:
 
 ```bash
 R=shelterbelt/<repository>
-RUN=<id of the red run>      # the number in its address
+RUN=<id of the newest red run>   # the number in its address
 SHA=$(gh api "repos/$R/actions/runs/$RUN" --jq .head_sha)
 
-# Where the branch was before the push.
-SUITE=$(gh api "repos/$R/actions/runs/$RUN" --jq .check_suite_id)
-START=$(gh api "repos/$R/check-suites/$SUITE" --jq .before)
+# Where the commits that are judged start. The report names it too.
+START=$(gh run view "$RUN" -R "$R" --log | awk -F '\t' '$1 == "security"' |
+  sed -n 's/.*this push is judged from \([0-9a-f]\{40\}\).*/\1/p' | head -n 1)
 
-# Two temporary branches: where the push started and where it ended.
+# Two temporary branches: where the judged commits start and where they end.
 git fetch origin
 git push origin "$START:refs/heads/scan/base" "$SHA:refs/heads/scan/head"
 gh pr create -R "$R" --base scan/base --head scan/head \
   --title "Secret check of a direct push" --body "Temporary. Do not merge."
 
-# Repeat until it says "completed success".
-gh api "repos/$R/commits/$SHA/check-runs?app_id=46505" \
-  --jq '.check_runs[] | "\(.status) \(.conclusion)"'
+# Repeat until the newest one says "completed success".
+gh api "repos/$R/commits/$SHA/check-runs?app_id=46505&filter=all" \
+  --jq '.check_runs | sort_by(.id) | last | "\(.status) \(.conclusion)"'
 
 gh pr close -R "$R" scan/head
 git push origin --delete scan/head scan/base
@@ -840,13 +878,13 @@ gh run rerun "$RUN" --failed -R "$R"
 ```
 
 - If GitGuardian reports a secret, the check stays red: revoke the secret first,
-  then close the incident as above and go through these steps again.
+  close the incident, and go through these steps again.
 - The temporary pull request also starts the repository's pull request workflows.
   Cancel them to save minutes: `gh run list -R "$R" --branch scan/head`, then
   `gh run cancel <id>`.
-- A push that created the branch (`START` is all zeros) or rewrote it
-  (a force-push) cannot be turned green this way. The next push is judged on its
-  own.
+- A push that created the branch or rewrote it (a force-push) stays red. The next
+  push is judged from the last pass that is still in the history, so what a
+  rewrite brought in is asked about again.
 
 ## What is not covered
 
@@ -886,7 +924,8 @@ gh run rerun "$RUN" --failed -R "$R"
   leaves out what the code hides from it, such as a part under
   `#ifndef __clang_analyzer__`.
 - A change that edits the workflow, or a `pom.xml` whose plugins run while Maven
-  resolves, can switch off its own check.
+  resolves, can switch off its own check. A direct push that does this can also
+  pass, and the next push is then judged from there.
 - A change to the accept list, to `exclude` in the workflow or to
   `.github/zizmor.yml` changes what is judged. All are visible in the diff.
 
