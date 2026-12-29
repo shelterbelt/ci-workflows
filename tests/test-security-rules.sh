@@ -100,6 +100,22 @@ service capability "    cap_add:
       - CHOWN
       - SYS_ADMIN"
 service capability-inline "    cap_add: [CAP_NET_ADMIN]"
+# Docker takes a capability name in any case.
+service capability-lower "    cap_add:
+      - sys_admin"
+service capability-lower-inline "    cap_add: [sys_admin]"
+service capability-lower-prefix '    cap_add:
+      - "cap_sys_ptrace"'
+service capability-lower-all "    cap_add: [all]"
+service capability-mixed "    cap_add:
+      - Cap_Net_Admin"
+service privileged-yes "    privileged: Yes"
+service privileged-on "    privileged: ON"
+service privileged-quoted-yes "    privileged: 'YES'"
+service harmless-lower "    cap_drop: [all]
+    cap_add:
+      - chown
+      - net_bind_service"
 service unconfined "    security_opt:
       - seccomp:unconfined"
 service unconfined-inline '    security_opt: ["apparmor=unconfined"]'
@@ -214,6 +230,16 @@ both socket-long docker-socket "the Docker socket in the long form"
 both socket-inline docker-socket "the Docker socket in one line"
 both capability dangerous-capability "a dangerous capability"
 both capability-inline dangerous-capability "a dangerous capability in one line"
+both capability-lower dangerous-capability "a capability in lower case"
+both capability-lower-inline dangerous-capability "a capability in lower case in one line"
+both capability-lower-prefix dangerous-capability "a capability with its prefix in lower case"
+both capability-lower-all dangerous-capability "all capabilities in lower case"
+both capability-mixed dangerous-capability "a capability in mixed case"
+both privileged-yes privileged "privileged written as Yes"
+both privileged-on privileged "privileged written as ON"
+both privileged-quoted-yes privileged "privileged written as a text YES"
+assert "harmless names in lower case give nothing" is harmless-lower/compose.yaml ""
+assert "nor in a template, in lower case" is harmless-lower/docker-compose.yml.j2 ""
 both unconfined unconfined "a security profile turned off"
 both unconfined-inline unconfined "a security profile turned off in one line"
 assert "harmless settings give nothing" is harmless/compose.yaml ""

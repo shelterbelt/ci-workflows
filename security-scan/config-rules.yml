@@ -18,7 +18,7 @@ rules:
       - pattern: "privileged: $VALUE"
       - metavariable-regex:
           metavariable: $VALUE
-          regex: ^["']?(true|True|TRUE|yes|on)["']?$
+          regex: ^["']?(?i:true|yes|on)["']?$
 
   - id: compose-host-namespace
     languages: [yaml]
@@ -44,6 +44,8 @@ rules:
           metavariable: $VOLUME
           regex: ^["']?(\$\{[A-Za-z0-9_]+:?-)?/(var/)?run/docker\.sock
 
+  # Docker takes a capability name in any case, so the values here and in the
+  # template rules are matched in any case.
   - id: compose-dangerous-capability
     languages: [yaml]
     severity: ERROR
@@ -53,7 +55,7 @@ rules:
           cap_add: [..., $CAPABILITY, ...]
       - metavariable-regex:
           metavariable: $CAPABILITY
-          regex: ^["']?(CAP_)?(ALL|SYS_ADMIN|SYS_PTRACE|SYS_MODULE|NET_ADMIN)["']?$
+          regex: ^["']?(?i:(CAP_)?(ALL|SYS_ADMIN|SYS_PTRACE|SYS_MODULE|NET_ADMIN))["']?$
 
   - id: compose-unconfined
     languages: [yaml]
@@ -77,7 +79,7 @@ rules:
     message: Service runs privileged
     paths:
       include: ["*compose*.yml.j2", "*compose*.yaml.j2"]
-    pattern-regex: ^[ \t-]*privileged:[ \t]*["']?(true|True|TRUE|yes|on)["']?[ \t]*(#.*)?$
+    pattern-regex: ^[ \t-]*privileged:[ \t]*["']?(?i:true|yes|on)["']?[ \t]*(#.*)?$
 
   - id: compose-template-host-namespace
     languages: [regex]
@@ -105,8 +107,8 @@ rules:
       include: ["*compose*.yml.j2", "*compose*.yaml.j2"]
     # Only an item of cap_add: the same word under cap_drop takes a right away.
     pattern-either:
-      - pattern-regex: ^[ \t]*cap_add:[ \t]*(#.*)?\n([ \t]*(-.*|#.*|\{[%#].*)?\n)*?[ \t]*-[ \t]*["']?(CAP_)?(ALL|SYS_ADMIN|SYS_PTRACE|SYS_MODULE|NET_ADMIN)["']?[ \t]*(#.*)?$
-      - pattern-regex: ^[ \t]*cap_add:[ \t]*\[[^\]\n]*\b(CAP_)?(ALL|SYS_ADMIN|SYS_PTRACE|SYS_MODULE|NET_ADMIN)\b
+      - pattern-regex: ^[ \t]*cap_add:[ \t]*(#.*)?\n([ \t]*(-.*|#.*|\{[%#].*)?\n)*?[ \t]*-[ \t]*["']?(?i:(CAP_)?(ALL|SYS_ADMIN|SYS_PTRACE|SYS_MODULE|NET_ADMIN))["']?[ \t]*(#.*)?$
+      - pattern-regex: ^[ \t]*cap_add:[ \t]*\[[^\]\n]*\b(?i:(CAP_)?(ALL|SYS_ADMIN|SYS_PTRACE|SYS_MODULE|NET_ADMIN))\b
 
   - id: compose-template-unconfined
     languages: [regex]
