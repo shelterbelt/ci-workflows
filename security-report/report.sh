@@ -10,7 +10,8 @@
 # RESULTS        Folder with the result files of the scans that ran in this job:
 #                the output "results" of security-scan. On a push it also holds
 #                the file push-start, which says from which commit the push is
-#                judged: the last one whose push job passed.
+#                judged: the last one whose push job passed. The file warnings,
+#                if there, holds lines that are named in the report.
 # ARTIFACTS      Space-separated names of result files that come from other jobs;
 #                may be empty. name:output may be missing only when the job
 #                "changes" succeeded and wrote exactly "false" to that output.
@@ -52,6 +53,7 @@ mkdir "$work/local" "$work/results" "$work/out" || stop "no temporary folder"
 : >"$work/errors"
 : >"$work/names"
 : >"$work/not_run"
+: >"$work/warnings"
 
 # A problem makes the verdict red.
 problem() {
@@ -89,6 +91,10 @@ if [ -n "${RESULTS:-}" ] && [ -d "$RESULTS" ]; then
   done
 fi
 [ "$found" -gt 0 ] || problem "there is no result of the scans of this job"
+# Only from this job: a line of it is shown, never judged.
+if [ -n "${RESULTS:-}" ] && [ -f "$RESULTS/warnings" ]; then
+  cp "$RESULTS/warnings" "$work/warnings" || warn "the warnings of the scan cannot be read"
+fi
 
 # --- the results that come from other jobs --------------------------------
 
@@ -169,12 +175,14 @@ is_commit() {
 push_start=''
 push_passed=false
 push_error=''
+push_first=false
 if [ "${EVENT:-}" = push ]; then
   handed="${RESULTS:-}/push-start"
   if [ -f "$handed" ]; then
     push_start="$(sed -n 's/^start=//p' "$handed")" || push_start=''
     push_passed="$(sed -n 's/^passed=//p' "$handed")" || push_passed=false
     push_error="$(sed -n 's/^error=//p' "$handed")" || push_error='where this push is judged from cannot be read'
+    push_first="$(sed -n 's/^first=//p' "$handed")" || push_first=false
   else
     push_error='the scan did not say where this push is judged from'
   fi
@@ -327,7 +335,8 @@ read_push() {
     [ -n "$this_push" ] || return 0
   fi
   [ -n "$push_start" ] || return 0
-  if [ "$push_start" != "${BEFORE:-}" ]; then
+  # A tag had nothing compared yet, also when it is moved from the start.
+  if [ "${REF_TYPE:-}" = tag ] || [ "$push_start" != "${BEFORE:-}" ]; then
     compared="$(api "repos/${repo}/compare/${push_start}...${sha}")" || return 0
   fi
   push_count="$(printf '%s' "$compared" |
@@ -364,7 +373,9 @@ from_pull_request() {
 # before, only the second counts.
 judge_push() {
   local readme="https://github.com/${repo%%/*}/ci-workflows#a-push-without-a-pull-request"
-  local branch="${REF_NAME:-}" attempt commit found covered=' ' uncovered since
+  local branch="${REF_NAME:-}" attempt commit found covered=' ' uncovered since unchecked=''
+  [ "$push_passed" = true ] || [ "$push_first" != true ] ||
+    unchecked=" The first commit of the history, ${push_start}, cannot be part of a pull request and is not checked."
   [ "${REF_TYPE:-}" != tag ] || branch="${DEFAULT_BRANCH:-}"
   read_push
   for ((attempt = 1; attempt <= TRIES; attempt++)); do
@@ -378,7 +389,7 @@ judge_push() {
     if [ "$run_status" = completed ] && [[ "$push_count" =~ ^[0-9]+$ ]] &&
       [ -n "$run_commits" ] && [ "$run_commits" -ge "$push_count" ]; then
       secrets_commits="$run_commits"
-      passed "GitGuardian reported success for the pushed commit. ${run_text}"
+      passed "GitGuardian reported success for the pushed commit. ${run_text}${unchecked}"
       return
     fi
     # With nothing to count and nothing to walk, waiting cannot change the answer.
@@ -431,7 +442,7 @@ judge_push() {
   elif [ "$push_passed" = true ]; then
     since="Judged are the commits since ${push_start}, where this job last passed."
   else
-    since="No earlier push passed this job, so only GitGuardian's own result for the pushed commit counts, for the commits since ${push_start}."
+    since="No earlier push passed this job, so only GitGuardian's own result for the pushed commit counts, for the commits since ${push_start}.${unchecked}"
   fi
   refused "pushed without a pull request, so not checked for secrets" \
     "Pushed without a pull request, so not checked for secrets. ${since} See the section 'A push without a pull request':" \
@@ -456,6 +467,7 @@ jq -n \
   --rawfile errors "$work/errors" \
   --rawfile names "$work/names" \
   --rawfile not_run "$work/not_run" \
+  --rawfile warnings "$work/warnings" \
   --argjson changed "$changed" \
   --arg accept "$accept_file" \
   --arg baseline "$baseline_file" \
@@ -466,6 +478,7 @@ jq -n \
   --arg commits "$secrets_commits" '
   def lines: split("\n") | map(select(. != ""));
   {kind: $kind, errors: ($errors | lines), results: ($names | lines), not_run: ($not_run | lines),
+   warnings: ($warnings | lines),
    changed_files: $changed, accept_path: $accept, baseline_path: $baseline,
    guardian: {state: $state, reason: $reason, detail: $detail, url: $url, commits: $commits}}' \
   >"$work/context.json" || stop "what was collected cannot be written"

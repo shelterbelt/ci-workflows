@@ -829,6 +829,7 @@ def main(work):
     if stale:
         warnings.append(
             f"accept list entries for CodeQL rules that match no finding of this run: {stale}")
+    warnings += sorted(set(context.get("warnings", [])))
 
     # --- the verdict ------------------------------------------------------
     reasons = []

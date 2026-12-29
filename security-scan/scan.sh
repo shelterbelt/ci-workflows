@@ -8,8 +8,9 @@
 #
 # EVENT        github.event_name
 # REF_TYPE     github.ref_type
-# PUSH_START, PUSH_PASSED, PUSH_ERROR  Pushes only: the outputs of
+# PUSH_START, PUSH_PASSED, PUSH_ERROR, PUSH_FIRST  Pushes only: the outputs of
 #              last-pass.sh, which say from which commit the push is judged.
+# AGE_WARNING  Weekly and manual runs only: the output of push-age.sh.
 # PR_HEAD_SHA  Head commit of the pull request (pull requests only).
 # CODE_RULES   true or false: whether Semgrep reads the code with p/default.
 # EXCLUDE      Files and folders that the code scanners, Semgrep, shellcheck and
@@ -111,6 +112,27 @@ note() {
   echo "security-scan: $1"
 }
 
+# A warning is named in the report and turns nothing red.
+warnings_file="$work/results/warnings"
+: >"$warnings_file"
+warn() {
+  printf '%s\n' "$1" >>"$warnings_file"
+  echo "security-scan: warning: $1"
+}
+
+# side_note SIDE MESSAGE: what could not be done on the head or on the base. On a
+# push the commit compared with stays until a push passes, so a base that cannot
+# be read would keep the branch red for ever. It is a warning there: what was not
+# read of the base counts as not there, so its findings count as new, and the
+# accept list can clear them. The head has no such leave.
+side_note() {
+  if [ "$1" = base ] && [ "${EVENT:-}" = push ]; then
+    warn "$2; what was not read of the commit compared with counts as not there, so its findings count as new"
+  else
+    note "$2"
+  fi
+}
+
 # pull IMAGE: anonymous pulls sometimes fail.
 pull() {
   local attempt
@@ -184,8 +206,15 @@ esac
 if [ "${EVENT:-}" = push ]; then
   passed=false
   [ "${PUSH_PASSED:-}" != true ] || [ -z "$base_sha" ] || passed=true
-  printf 'start=%s\npassed=%s\nerror=%s\n' "$base_sha" "$passed" "${PUSH_ERROR:-}" \
+  first=false
+  [ "${PUSH_FIRST:-}" != true ] || [ -z "$base_sha" ] || first=true
+  printf 'start=%s\npassed=%s\nerror=%s\nfirst=%s\n' "$base_sha" "$passed" "${PUSH_ERROR:-}" "$first" \
     >"$work/results/push-start" || fail "the start of the push cannot be written"
+fi
+
+if [ -n "${AGE_WARNING:-}" ]; then
+  warn "$AGE_WARNING"
+  echo "::warning::security-scan: ${AGE_WARNING}"
 fi
 
 # --- the two worktrees ----------------------------------------------------
@@ -233,7 +262,7 @@ if [ -n "$base_sha" ]; then
   if worktree base "$base_sha"; then
     sides+=(base)
   else
-    note "the base could not be checked out"
+    side_note base "the base could not be checked out"
   fi
 fi
 
@@ -256,12 +285,17 @@ if [ "${ONLY:-}" = maven-packages ]; then
   [ ! -s "$work/errors" ] || fail "the head and the base could not both be checked out"
   for side in ${sides[@]+"${sides[@]}"}; do
     quietly python3 -I "$here/collect.py" inputs maven --repo "$work/$side" --out "$work/poms-$side" ||
+      { [ "$side" = base ] && [ "${EVENT:-}" = push ]; } ||
       fail "the pom.xml files of the $side cannot be listed"
   done
   [ -s "$work/poms-head" ] || fail "there is no tracked pom.xml"
   quietly maven_resolve head || fail "Maven could not resolve the packages of the head"
   if [ -f "$work/poms-base" ] && ! cmp -s "$work/poms-head" "$work/poms-base"; then
-    quietly maven_resolve base || fail "Maven could not resolve the packages of the base"
+    # As side_note has it: on a push this base must not hold the branch red.
+    if ! quietly maven_resolve base; then
+      [ "${EVENT:-}" = push ] || fail "Maven could not resolve the packages of the base"
+      echo "::warning::security-scan: Maven could not resolve the packages of the commit compared with, so vulnerabilities of its pom.xml files may count as new"
+    fi
   fi
   quietly python3 -I "$here/collect.py" poms --from "$work/m2" --to "$work/maven-files" ||
     fail "there is no POM file to hand over"
@@ -308,16 +342,16 @@ resolve_side() {
   while IFS=$'\t' read -r -d '' digest path; do
     out="$work/python-$side/$path"
     name="${path//[^[:print:]]/ }"
-    mkdir -p "$out" || { note "no folder for the resolved $name"; continue; }
+    mkdir -p "$out" || { side_note "$side" "no folder for the resolved $name"; continue; }
     if [ "$side" = base ] && [ "$(cat "$work/python-head/$path/digest" 2>/dev/null)" = "$digest" ]; then
       cp "$work/python-head/$path/requirements.txt" "$out/requirements.txt" ||
-        { note "the resolved $name could not be copied"; continue; }
+        { side_note "$side" "the resolved $name could not be copied"; continue; }
     else
       echo "security-scan: resolving $name of the $side"
       quietly compile "$side" "$path" "$out/requirements.txt" ||
-        { note "$name could not be resolved"; rm -rf "$out"; continue; }
+        { side_note "$side" "$name could not be resolved"; rm -rf "$out"; continue; }
       quietly python3 -I "$here/collect.py" pins --file "$out/requirements.txt" ||
-        { note "$name names a package by an address, so it cannot be checked"; rm -rf "$out"; continue; }
+        { side_note "$side" "$name names a package by an address, so it cannot be checked"; rm -rf "$out"; continue; }
       echo "$digest" >"$out/digest"
     fi
     printf '%s\0' "$path" >>"$work/resolved-$side"
@@ -325,9 +359,11 @@ resolve_side() {
 }
 
 for side in ${sides[@]+"${sides[@]}"}; do
-  quietly python3 -I "$here/collect.py" inputs python --repo "$work/$side" --errors "$errors_file" \
+  list_errors="$errors_file"
+  [ "$side" != base ] || [ "${EVENT:-}" != push ] || list_errors="$warnings_file"
+  quietly python3 -I "$here/collect.py" inputs python --repo "$work/$side" --errors "$list_errors" \
     --out "$work/python-inputs-$side" ||
-    note "the requirements files of the $side could not be listed"
+    side_note "$side" "the requirements files of the $side could not be listed"
 done
 if [ -s "$work/python-inputs-head" ]; then
   if [ -z "${PYTHON_VERSION:-}" ]; then
@@ -418,10 +454,10 @@ if fetch_trivy && quietly fetch_database; then
   for side in ${sides[@]+"${sides[@]}"}; do
     echo "security-scan: scanning the $side"
     quietly trivy_fs "$work/$side" "$work/$side.json" --scanners vuln,misconfig \
-      ${variables[@]+"${variables[@]}"} || note "Trivy failed on the $side"
+      ${variables[@]+"${variables[@]}"} || side_note "$side" "Trivy failed on the $side"
     [ -s "$work/resolved-$side" ] || continue
     quietly trivy_fs "$work/python-$side" "$work/python-$side.json" --scanners vuln ||
-      note "Trivy failed on the resolved requirements of the $side"
+      side_note "$side" "Trivy failed on the resolved requirements of the $side"
   done
 fi
 
@@ -434,7 +470,12 @@ collect() {
   [ -s "$result" ] || fail "the result of $scanner could not be written"
 }
 
+# On a push with a start, a base that was not read is empty, not absent.
+lenient=()
+[ "${EVENT:-}" != push ] || [ -z "$base_sha" ] || lenient=(--warnings "$warnings_file")
+
 args=(--head-dir "$work/head" --head-report "$work/head.json" --variables "$variables_path")
+args+=(${lenient[@]+"${lenient[@]}"})
 [ -z "${MAVEN_PACKAGES:-}" ] || args+=(--maven-given)
 [ ! -s "$work/resolved-head" ] ||
   args+=(--head-python "$work/python-head.json" --head-resolved "$work/resolved-head")
@@ -535,15 +576,17 @@ if [ "$CODE_RULES" = true ]; then
   errors_file="$work/errors-semgrep"
   : >"$errors_file"
   args=(--head-dir "$work/head" --head-report "$work/semgrep-head.json" --exclude "${EXCLUDE:-}")
+  args+=(${lenient[@]+"${lenient[@]}"})
   if semgrep_ready; then
     args+=(--secret-rules "$secret_rules")
     for side in ${sides[@]+"${sides[@]}"}; do
       echo "security-scan: reading the code of the $side"
       status=0
-      code_copy "$side" || { note "the $side could not be copied for Semgrep"; continue; }
+      code_copy "$side" || { side_note "$side" "the $side could not be copied for Semgrep"; continue; }
       quietly semgrep_scan "$side" || status=$?
-      [ "$status" = 0 ] || note "Semgrep ended with status $status on the $side"
-      # A base that was not read is null in the result, never empty.
+      [ "$status" = 0 ] || side_note "$side" "Semgrep ended with status $status on the $side"
+      # A base that was not read is not handed over. Outside a push it is then null
+      # in the result, never empty.
       if [ "$side" = base ] && [ "$status" = 0 ]; then
         args+=(--base-dir "$work/base" --base-report "$work/semgrep-base.json")
       fi
@@ -661,11 +704,12 @@ scan_named() {
   errors_file="$work/errors-$kind"
   : >"$errors_file"
   args=(--head-dir "$work/head" --head-targets "$work/targets-$kind-head" --exclude "${EXCLUDE:-}")
+  args+=(${lenient[@]+"${lenient[@]}"})
   for side in ${sides[@]+"${sides[@]}"}; do
     list="$work/targets-$kind-$side"
     quietly python3 -I "$here/collect.py" targets "$kind" --repo "$work/$side" \
       --exclude "${EXCLUDE:-}" --out "$list" ||
-      { note "the files of the $side could not be listed for $name"; continue; }
+      { side_note "$side" "the files of the $side could not be listed for $name"; continue; }
     targets=()
     while IFS= read -r -d '' file; do
       targets+=("$file")
@@ -678,7 +722,7 @@ scan_named() {
     echo "security-scan: $name on ${#targets[@]} files of the $side"
     status=0
     quietly "run_$kind" "$side" || status=$?
-    succeeded "$kind" "$status" || note "$name ended with status $status on the $side"
+    succeeded "$kind" "$status" || side_note "$side" "$name ended with status $status on the $side"
     if [ "$side" = head ]; then
       args+=(--head-report "$work/$kind-head.json")
     elif succeeded "$kind" "$status"; then

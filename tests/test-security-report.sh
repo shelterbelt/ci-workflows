@@ -1066,6 +1066,13 @@ EVENT=push REF_TYPE=tag REF_NAME=v1.0.0 report
 assert "a tag on a commit that passed is green" green
 assert "without asking about pull requests" not_called "/pulls"
 
+# A tag is moved from the commit that passed last, so that the commit before the
+# push is the start.
+pushed
+EVENT=push REF_TYPE=tag REF_NAME=v1.0.0 BEFORE="${P}" report
+assert "a tag moved forward from the start is judged like any tag" green
+assert "from the commits since the start" called "compare/${P}...${M}"
+
 section "GitGuardian on a push without a pull request"
 
 direct
@@ -1179,6 +1186,35 @@ pushed
 from '' false
 push
 assert "with no start at all it is red" red_with "pushed without a pull request"
+
+pushed
+from "${P}" false
+echo first=true >>"${RES}/push-start"
+runs "${M}" "$(run 3 success 2)"
+push
+assert "from the first commit, GitGuardian's success for the rest is green" green
+assert "and the report says that the first commit is not checked" summary "cannot be part of a pull request"
+
+pushed
+from "${P}" false
+echo first=true >>"${RES}/push-start"
+runs "${M}"
+push
+assert "so does a red report" summary "cannot be part of a pull request"
+
+pushed
+from "${P}" false
+runs "${M}" "$(run 3 success 2)"
+push
+assert "it is not said of another start" no_summary "cannot be part of a pull request"
+
+section "warnings of the scan"
+
+pushed
+echo "something of the base was not read" >"${RES}/warnings"
+push
+assert "a warning of the scan is named in the report" summary "something of the base was not read"
+assert "and turns nothing red" green
 
 section "a start that cannot be told"
 
