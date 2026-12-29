@@ -43,9 +43,9 @@ jobs:
         with:
           category: /language:${{ matrix.language }}
 
-  # The verdict, as in ci.yml: the same steps, needs and rights. Outside a pull
-  # request it lists all findings, and is red for one that is neither in the
-  # baseline nor accepted.
+  # The verdict, as in ci.yml: the same steps and needs, and the same rights but
+  # actions: read, which only a push needs. Outside a pull request it lists all
+  # findings, and is red for one that is neither in the baseline nor accepted.
   security:
     needs: [codeql]
     if: ${{ !cancelled() }}
