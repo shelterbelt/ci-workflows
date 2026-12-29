@@ -191,6 +191,12 @@ path="${path%%\?*}"
 path="${path#repos/owner/repo/}"
 if [ "${path}" = actions/runs/7/artifacts ]; then
   [ -z "${LIST_FAILS:-}" ] || exit 1
+  # LIST_EMPTY: the numbers of the listings that do not show the artifacts yet.
+  echo . >>"${API}/listings"
+  if [[ " ${LIST_EMPTY:-} " == *" $(wc -l <"${API}/listings" | tr -d ' ') "* ]]; then
+    echo '{"artifacts": []}' | answer
+    exit
+  fi
   jq -R 'split(" ") | {id: (.[0] | tonumber), name: .[1], expired: false}' "${API}/uploads" |
     jq -s '{artifacts: .}' | answer
   exit
@@ -890,6 +896,22 @@ artifact security-xcode xcode-analyzer
 NEEDS="$(handed security-xcode)" NAMES=security-xcode LIST_FAILS=1 report
 assert "a failed listing of the artifacts is red" red
 
+# GitHub can take a moment to list what a job has just uploaded. The script asks
+# once for the names, and fetch-artifact.sh once more for each file.
+for late in "1" "2" "1 2 3"; do
+  fresh
+  artifact security-xcode xcode-analyzer
+  NEEDS="$(handed security-xcode)" NAMES=security-xcode LIST_EMPTY="${late}" report
+  assert "an artifact that listing ${late} does not show is still read" green
+  assert "after listing ${late}: it is waited for" called "sleep 5"
+done
+
+fresh
+artifact security-xcode xcode-analyzer
+NEEDS="$(handed security-xcode)" NAMES=security-xcode LIST_EMPTY="$(echo {1..20})" report
+assert "an artifact that is never listed is red" red
+assert "and it was asked for 6 times" test "$(grep -c '^sleep 5' "${TMP}/run/calls")" -eq 5
+
 fresh
 artifact security-xcode xcode-analyzer
 NEEDS="$(handed security-xcode)" NAMES=security-xcode report
@@ -901,6 +923,7 @@ NEEDS='{"changes":{"result":"success","outputs":{"build":"false"}},"xcode":{"res
   NAMES='security-xcode:build' report
 assert "name:output may be missing when changes wrote false" green
 assert "and is listed as not run" summary "security-xcode"
+assert "nothing is waited for after a job that was rightly skipped" not_called "sleep"
 
 fresh
 NEEDS='{"changes":{"result":"success","outputs":{"build":"true"}}}' NAMES='security-xcode:build' report

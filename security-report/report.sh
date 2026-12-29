@@ -120,12 +120,17 @@ written_false() {
 }
 
 listing=''
-if [ "${#scans[@]}" -gt 0 ]; then
+list_artifacts() {
   listing="$(api --paginate "repos/${repo}/actions/runs/${GITHUB_RUN_ID:?}/artifacts?per_page=100" \
     --jq '.artifacts[] | select(.expired | not) | .name')" || {
     problem "the artifacts of this run cannot be listed"
     listing=''
+    return 1
   }
+}
+listable=false
+if [ "${#scans[@]}" -gt 0 ] && list_artifacts; then
+  listable=true
 fi
 
 # Whether a result is missing for a reason that "changes" gave.
@@ -138,6 +143,13 @@ for scan in ${scans[@]+"${scans[@]}"}; do
   name="${scan%%:*}"
   output=''
   [ "$name" = "$scan" ] || output="${scan#*:}"
+  # GitHub can take a moment to list what a job has just uploaded.
+  for attempt in 1 2 3 4 5; do
+    [ "$listable" = true ] && ! grep -q -x -F -- "${name}" <<<"$listing" || break
+    [ -z "$output" ] || ! written_false "$output" || break
+    sleep 5
+    list_artifacts || break
+  done
   if ! grep -q -x -F -- "${name}" <<<"$listing"; then
     if [ -n "$output" ] && written_false "$output"; then
       excused=true
