@@ -65,8 +65,9 @@ finish() {
 
 mkdir "${TMP}/bin"
 
-# API holds one file per page of runs, runs.N.json, and one per run for its jobs,
-# jobs.ID.json. A file fail.runs or fail.jobs holding N makes the first N
+# API holds one file per page of runs, runs.N.json, one per run for its jobs,
+# jobs.ID.json, one per earlier attempt, attempt.ID.N.json, one per check suite,
+# suite.ID.json, and compare.json. A file fail.KIND holding N makes the first N
 # questions of that kind fail.
 cat >"${TMP}/bin/gh" <<'EOF'
 #!/usr/bin/env bash
@@ -93,6 +94,19 @@ case "${path}" in
     else
       echo '{"total_count": 0, "workflow_runs": []}'
     fi
+    ;;
+  repos/owner/repo/actions/runs/*/attempts/*/jobs)
+    failing attempts
+    id="${path#repos/owner/repo/actions/runs/}"
+    n="${id#*/attempts/}"
+    cat "${API}/attempt.${id%%/*}.${n%/jobs}.json" 2>/dev/null || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
+    ;;
+  repos/owner/repo/check-suites/*)
+    failing suites
+    cat "${API}/suite.${path##*/}.json" 2>/dev/null || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
+    ;;
+  repos/owner/repo/compare/*)
+    cat "${API}/compare.json" 2>/dev/null || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
     ;;
   repos/owner/repo/actions/runs/*/jobs)
     failing jobs
@@ -148,7 +162,18 @@ fresh() {
 a_run() {
   jq -cn --argjson id "$1" --arg h "$2" --arg b "${3:-main}" --arg e "${4:-push}" \
     --arg p "${5:-.github/workflows/ci.yml}" \
-    '{id: $id, head_sha: $h, head_branch: $b, event: $e, path: $p}'
+    '{id: $id, head_sha: $h, head_branch: $b, event: $e, path: $p, check_suite_id: ($id + 10000)}'
+}
+
+# began ID COMMIT: the commit that the branch had before the push of that run.
+began() {
+  jq -cn --arg b "$2" '{before: $b}' >"${API}/suite.$(($1 + 10000)).json"
+}
+
+# attempt ID N CONCLUSION: an earlier attempt of a run.
+attempt() {
+  jq -cn --arg c "$3" '{total_count: 1, jobs: [{name: "security", conclusion: $c}]}' \
+    >"${API}/attempt.$1.$2.json"
 }
 
 # page N TOTAL RUN...: one page of the list, newest first.
@@ -183,6 +208,7 @@ last_pass() {
     cd "${CHECKOUT:-${REPO}}" &&
       env PATH="${TMP}/bin:${PATH}" CALLS="${TMP}/calls" API="${API}" GITHUB_OUTPUT="${TMP}/output" \
         GH_TOKEN="${TOKEN-token}" GITHUB_REPOSITORY=owner/repo GITHUB_SHA="${HEAD_SHA}" GITHUB_RUN_ID=900 \
+        GITHUB_RUN_ATTEMPT="${ATTEMPT-1}" RETRY_WAIT_SECONDS=1 \
         GITHUB_WORKFLOW_REF="${WORKFLOW_REF-owner/repo/.github/workflows/ci.yml@refs/heads/main}" \
         GITHUB_JOB="${JOB-security}" DEFAULT_BRANCH=main REF_TYPE="${REF_TYPE:-branch}" \
         BEFORE="${BEFORE-${THREE}}" bash "${SCRIPT}" 2>&1
@@ -324,27 +350,97 @@ fresh
 listed "$(a_run 3 "${THREE}")" "$(a_run 2 "${TWO}")"
 verdict 3 failure
 verdict 2 failure
+began 2 "${ONE}"
 last_pass
-assert "with red runs left only, the start is before the oldest of them" never "${ONE}"
+assert "with red runs left only, the start is where the oldest of them began" never "${ONE}"
+assert "which its check suite says" called "check-suites/10002"
+
+# One red push of TWO and THREE, then one of FOUR.
+fresh
+listed "$(a_run 1 "${THREE}")"
+verdict 1 failure
+began 1 "${ONE}"
+last_pass
+assert "every commit of the oldest red push is judged, not its last one only" never "${ONE}"
 
 fresh
 listed "$(a_run 2 "${THREE}")"
 verdict 2 failure
+began 2 "${TWO}"
 BEFORE="${ONE}" last_pass
 assert "the commit before the push is used when it is older" never "${ONE}"
 
 fresh
-listed "$(a_run 2 "${THREE}")" "$(a_run 1 "${ONE}")"
+listed "$(a_run 2 "${THREE}")" "$(a_run 1 "${TWO}")"
 verdict 2 failure
 jobs 1 unit=success ci-ok=success
-BEFORE="${THREE}" last_pass
-assert "a run from before the job existed does not move the start back" never "${TWO}"
+began 1 "${ONE}"
+last_pass
+assert "a run whose job is not listed still says where the oldest push began" never "${ONE}"
 
 fresh
-listed "$(a_run 1 "${ONE}")"
+listed "$(a_run 1 "${TWO}")"
 verdict 1 failure
+began 1 "${ZERO}"
+last_pass
+assert "a push that created the branch takes the start to the first commit" never "${ONE}"
+assert "and that commit is said not to be checked" test "$(out first)" = true
+assert "in the log too" logged "${ONE} is the first commit of the history"
+
+fresh
+listed "$(a_run 1 "${GONE}")"
+began 1 "${ABANDONED}"
+last_pass
+assert "after a force-push, the start is what the two histories have in common" never "${TWO}"
+
+fresh
+listed "$(a_run 1 "${GONE}")"
+began 1 "${GONE}"
+echo "{\"merge_base_commit\": {\"sha\": \"${TWO}\"}}" >"${API}/compare.json"
+last_pass
+assert "for a commit that the checkout does not have, GitHub is asked" never "${TWO}"
+
+fresh
+listed "$(a_run 1 "${GONE}")"
+began 1 "${GONE}"
+last_pass
+assert "and when nothing is known of it, the start is the first commit" never "${ONE}"
+
+# SIDE and THREE have TWO in common.
+fresh
+HEAD_SHA="${MERGE}"
+listed "$(a_run 1 "${GONE}")"
+began 1 "${SIDE}"
 BEFORE="${THREE}" last_pass
-assert "when the oldest judged run is at the first commit, that is the start" never "${ONE}"
+assert "two commits that are not one behind the other give what they share" never "${TWO}"
+HEAD_SHA="${FOUR}"
+
+# A re-run of the run that created the branch: only a newer run is listed.
+fresh
+listed "$(a_run 901 "${FOUR}")"
+verdict 901 failure
+began 901 "${FOUR}"
+BEFORE="${ZERO}" last_pass
+assert "a run that started later says nothing about where to begin" never ''
+
+fresh
+listed "$(a_run 1 "${GONE}")"
+began 1 "${FOUR}"
+BEFORE="${ZERO}" last_pass
+assert "the pushed commit is never what it is compared with" never "${THREE}"
+
+fresh
+listed "$(a_run 1 "${TWO}")"
+verdict 1 failure
+last_pass
+assert "a check suite that cannot be read gives no start" untold "checks: read"
+
+fresh
+listed "$(a_run 1 "${TWO}")"
+verdict 1 failure
+echo '{}' >"${API}/suite.10001.json"
+last_pass
+assert "nor one that does not say what was there before" untold "cannot be read"
 
 for before in "${ZERO}" '' "${GONE}"; do
   fresh
@@ -356,8 +452,9 @@ done
 fresh
 listed "$(a_run 1 "${THREE}")"
 jobs 1 'Security check=success'
+began 1 "${TWO}"
 last_pass
-assert "a job with a name of its own is not found, so nothing counts" never "${THREE}"
+assert "a job with a name of its own is not found, so nothing counts" never "${TWO}"
 
 fresh
 listed
@@ -369,6 +466,59 @@ listed "$(a_run 1 "${TWO}")"
 verdict 1 success
 REF_TYPE=tag BEFORE="${ZERO}" last_pass
 assert "a tag is judged from where the default branch passed" from "${TWO}"
+
+# --- an earlier attempt of this run ---------------------------------------
+
+section "a re-run of the only passing run"
+
+fresh
+listed "$(a_run 900 "${FOUR}")"
+attempt 900 1 success
+ATTEMPT=2 last_pass
+assert "an earlier attempt of this run that passed counts" from "${FOUR}"
+assert "the log names it" logged "passed it in attempt 1 of this run"
+
+fresh
+listed "$(a_run 900 "${FOUR}")"
+attempt 900 1 success
+attempt 900 2 failure
+ATTEMPT=3 last_pass
+assert "also when a later one failed" from "${FOUR}"
+
+fresh
+listed
+attempt 900 1 failure
+ATTEMPT=2 last_pass
+assert "an attempt that failed does not" never "${THREE}"
+
+fresh
+listed "$(a_run 900 "${FOUR}")" "$(a_run 1 "${ONE}")"
+verdict 1 success
+attempt 900 1 success
+ATTEMPT=2 last_pass
+assert "a pass of another run comes first" from "${ONE}"
+assert "and then the attempts are not read" not_called "/attempts/"
+
+fresh
+listed "$(a_run 2 "${THREE}")"
+verdict 2 failure
+attempt 2 1 success
+attempt 900 1 failure
+began 2 "${TWO}"
+ATTEMPT=2 last_pass
+assert "an earlier attempt of another run never counts" never "${TWO}"
+assert "and is not asked for" not_called "actions/runs/2/attempts"
+
+fresh
+listed "$(a_run 900 "${FOUR}")"
+attempt 900 1 success
+last_pass
+assert "a first attempt has none to read" not_called "/attempts/"
+
+fresh
+listed
+ATTEMPT=2 last_pass
+assert "attempts that cannot be read give no start" untold "earlier attempt"
 
 # --- many runs ------------------------------------------------------------
 
@@ -407,6 +557,56 @@ for ((n = 1; n <= 10; n++)); do
 done
 last_pass
 assert "more runs than GitHub lists, none of them a pass, is not 'never passed'" untold "more earlier runs than GitHub lists"
+
+fresh
+page 1 120 "$(a_run 2 "${THREE}")"
+verdict 2 failure
+last_pass
+assert "a list that is shorter than GitHub counts is not the whole list" untold "listed 1 earlier runs and counts 120"
+
+# --- commits without the job ----------------------------------------------
+
+section "runs of commits that do not have the job"
+
+git init -q -b main "${TMP}/jobless"
+mkdir -p "${TMP}/jobless/.github/workflows"
+other() {
+  git -C "${TMP}/jobless" -c user.name=test -c user.email=test@example.invalid \
+    -c commit.gpgsign=false -c core.hooksPath=/dev/null "$@"
+}
+# written CONTENT: commits it as the workflow; prints the hash.
+written() {
+  printf '%b' "$1" >"${TMP}/jobless/.github/workflows/ci.yml" &&
+    other add -A && other commit -q -m change && other rev-parse HEAD
+}
+WITHOUT="$(written 'jobs:\n  unit:\n    permissions:\n      security-events: read\n')"
+WITH="$(written 'jobs:\n  unit:\n  security:\n    runs-on: x\n')"
+QUOTED="$(written 'jobs:\n    "security" :\n        runs-on: x\n')"
+LATEST="$(written 'jobs:\n  security: {runs-on: x}\n')"
+
+# many COMMIT: 100 runs of it.
+many() {
+  jq -cn --arg h "$1" --argjson first "$2" \
+    'range($first; $first + 100) | {id: ., head_sha: $h, head_branch: "main", event: "push", path: ".github/workflows/ci.yml", check_suite_id: (. + 10000)}'
+}
+
+fresh
+page 1 400 "$(many "${WITHOUT}" 400)"
+page 2 400 "$(many "${WITHOUT}" 300)"
+page 3 400 "$(many "${WITHOUT}" 200)"
+page 4 400 "$(many "${WITHOUT}" 100)"
+began 100 "${ZERO}"
+CHECKOUT="${TMP}/jobless" HEAD_SHA="${LATEST}" BEFORE="${QUOTED}" last_pass
+assert "more than 300 runs from before the job are no dead end" never "${WITHOUT}"
+assert "their jobs are not asked for" not_called "/jobs "
+
+for commit in "${WITH}" "${QUOTED}" "${LATEST}"; do
+  fresh
+  listed "$(a_run 1 "${commit}")"
+  verdict 1 success
+  CHECKOUT="${TMP}/jobless" HEAD_SHA="${LATEST}" last_pass
+  assert "a job written in another way is looked for: ${commit:0:8}" from "${commit}"
+done
 
 # --- what cannot be read --------------------------------------------------
 
@@ -472,7 +672,7 @@ assert "a shallow checkout cannot tell what is in history" untold "whole history
 section "the action"
 
 step() {
-  awk '/^    - id: push$/ { inside = 1 } inside && /^    - id: maven$/ { exit } inside' "${ACTION}"
+  awk '/^    - id: / { inside = ($3 == "push") } inside' "${ACTION}"
 }
 step_has() {
   grep -q -F -- "$1" <<<"$(step)"

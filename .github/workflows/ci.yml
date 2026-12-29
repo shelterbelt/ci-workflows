@@ -40,8 +40,11 @@ jobs:
     timeout-minutes: 12
     permissions:
       contents: read
-      # coverage and maven-files.sh list the artifacts of the run.
+      # coverage and maven-files.sh list the artifacts of the run, and
+      # security-scan the earlier runs on a push.
       actions: read
+      # security-scan reads a check suite when no earlier push passed.
+      checks: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

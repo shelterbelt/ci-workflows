@@ -388,7 +388,7 @@ the shared zizmor settings; the report says so.
 | `only` | no | `maven-packages`: resolve the Maven packages, upload their POM files, and do nothing else |
 | `maven-packages` | when the repository has a `pom.xml` | `security-maven`, the artifact of the job that ran with `only` |
 | `needs` | with `maven-packages` | `${{ toJSON(needs) }}` |
-| `github-token` | no, default the job token | Reads the artifacts of the run, with `maven-packages`, and on a push the earlier runs of the workflow and their jobs. The scanners do not get it |
+| `github-token` | no, default the job token | Reads the artifacts of the run, with `maven-packages`; the earlier runs of the workflows and their jobs, and on a push without an earlier pass a check suite. The scanners do not get it |
 | `tfvars` | no | Tracked JSON file with Terraform variables that switch on resources that are off by default. A key that looks like a secret is refused |
 | `dependency-review` | no | `${{ steps.<id>.outputs.vulnerable-changes }}` of `actions/dependency-review-action` run with `warn-only: true`. Public repositories |
 | `dependency-review-expected` | no, default `false` | `true` turns a pull request red when that output is missing |
@@ -454,8 +454,10 @@ resolved in a job of their own, named `maven-packages`, that does nothing else:
     timeout-minutes: 15
     permissions:
       contents: read
-      # On a push, the POM files are resolved for where the job security judges it from.
+      # On a push, the POM files are resolved for where the job security judges it
+      # from. checks: read is used only when no earlier push passed.
       actions: read
+      checks: read
     outputs:
       security-maven: ${{ steps.resolve.outputs.digest }}
     steps:
@@ -516,8 +518,8 @@ it).
 | `comment-digest` | On a pull request, the digest of the text of the comment. Declare it as the job output `security-comment` |
 
 Permissions: `contents: read`, `actions: read`, `checks: read`,
-`pull-requests: read`; `security-events: read` with `codeql-languages`. The
-GitGuardian app must be installed on the repository: its check is how secrets are
+`pull-requests: read`; `security-events: read` with `codeql-languages`. The same
+in `security.yml`, whose weekly run reads the push runs. The GitGuardian app must be installed on the repository: its check is how secrets are
 judged. The newest result of a commit counts, and only `success` passes.
 
 ### How a push is judged
@@ -531,19 +533,62 @@ run, a pull request run, another branch and another workflow do not count.
 
 This needs:
 
-- `actions: read` on the job, and on `maven-packages` where there is one.
-  Without it every push is red.
+- `actions: read` and `checks: read` on the job, and on `maven-packages` where
+  there is one. Without `actions: read` every push is red; `checks: read` is used
+  only when nothing passed.
 - The job named `security`, without a `name:`, because it is found by its id.
-- At least one earlier pass that GitHub still has. A new repository has none, and
-  GitHub deletes runs after the retention period of the repository (Settings,
-  Actions, General; 90 days unless changed), so a repository without a push for
-  that long has none either. A renamed workflow file has none. The push is then
-  red, and passes only with GitGuardian's own result for the pushed commit, as
-  [below](#a-push-without-a-pull-request).
 
 A push that fails for any reason does not become a start. The next one passes all
 the same when what was wrong is gone and every commit since the start came through
 a pull request that GitGuardian passed.
+
+**Running a push run again.** When no other run has a pass, an earlier attempt of
+the same run counts: the commit is the same and the job passed it then. What
+GitGuardian says of the commit now still decides about secrets. Earlier attempts
+of other runs never count.
+
+**When nothing passed.** A new repository has no earlier pass, and neither has a
+renamed workflow file, or a repository whose runs GitHub has deleted. The push is
+then red and passes only with GitGuardian's own result for the pushed commit, as
+[below](#a-push-without-a-pull-request). That result has to cover every commit
+that the oldest push run of the workflow which GitHub still has brought in, and
+all after it; when the commit before this push is older still, everything after
+that one. When the oldest push created the branch or replaced the history, that
+is everything after the first commit. **The first
+commit of a history cannot be put into a pull request, so it is not checked**; the
+report says so, and only GitGuardian's own monitoring sees it. When the workflow
+gets the job `security` for the first time, the same rule applies to the runs it
+had before.
+
+**What GitHub deletes is forgotten.** It deletes runs, red ones too, after the
+retention period of the repository (Settings, Actions, General; 90 days unless
+changed; a private repository allows up to 400). So:
+
+- A repository without a push run for that long has no pass left.
+- A red push whose run is deleted is no longer known. The next push is judged from
+  the commit before it, which is the red one, and a temporary pull request for the
+  newer commits turns it green without asking about the red ones. Deal with a red
+  push before its run is deleted.
+
+The weekly run of `security.yml`, and a manual run, warn in their summary when the
+newest push run did not pass the job `security`, when the newest pass is more than
+45 days old, or when no run with the job is listed. It is a warning in a run that
+may be green, so read it. GitHub switches off the scheduled workflows of a public
+repository after 60 days without activity; the warning then stops too.
+
+**What the job cannot get past.**
+
+- When the commit compared with cannot be scanned (a dependency that can no longer
+  be resolved, a scanner that fails on the old code), a push names it as a warning
+  and counts every finding that was not read there as new. Accept them through the
+  accept list if they are old. On a pull request it is an error, as before.
+- A baseline entry is proven on a push against the start, which can be older than
+  the base of the pull request that added it. So a finding that arrived with a red
+  push cannot be taken into the baseline: the pull request is green, and the push
+  is red with "without proof". Take the entry out again and use the accept list.
+- After more than 300 earlier runs of the job without a pass, or more than 1000
+  push runs, the start cannot be told and the push is red until GitHub has deleted
+  older runs.
 
 **What turns the verdict red:**
 
@@ -834,8 +879,8 @@ what it could not read is red although it may hold nothing. Pass the value throu
 
 **The result of `security-xcode` is missing**, or a scanner could not be
 downloaded. A `xcode-27` runner is not always there, and a download can fail:
-`gh run rerun <run> --failed`. The analyzer's result is kept for one day; after
-that re-run the whole run.
+`gh run rerun <run> --failed`. The analyzer's result and the POM files of
+`maven-packages` are kept for one day; after that re-run the whole run.
 
 ## A push without a pull request
 
@@ -858,9 +903,11 @@ R=shelterbelt/<repository>
 RUN=<id of the newest red run>   # the number in its address
 SHA=$(gh api "repos/$R/actions/runs/$RUN" --jq .head_sha)
 
-# Where the commits that are judged start. The report names it too.
-START=$(gh run view "$RUN" -R "$R" --log | awk -F '\t' '$1 == "security"' |
-  sed -n 's/.*this push is judged from \([0-9a-f]\{40\}\).*/\1/p' | head -n 1)
+# Where the commits that are judged start. The report names it too. Only the line
+# that the job writes itself is taken, not the same words in a file name or in a
+# message of a scanner.
+START=$(gh run view "$RUN" -R "$R" --log | awk -F '\t' '$1 == "security" { print $3 }' |
+  sed -n 's/^[^ ]* security-scan: this push is judged from \([0-9a-f]\{40\}\)$/\1/p' | head -n 1)
 
 # Two temporary branches: where the judged commits start and where they end.
 git fetch origin
@@ -877,18 +924,26 @@ git push origin --delete scan/head scan/base
 gh run rerun "$RUN" --failed -R "$R"
 ```
 
+In a repository with a job `maven-packages`, run the whole run again (leave out
+`--failed`): the POM files of the first attempt are kept for one day only.
+
 - If GitGuardian reports a secret, the check stays red: revoke the secret first,
   close the incident, and go through these steps again.
 - The temporary pull request also starts the repository's pull request workflows.
   Cancel them to save minutes: `gh run list -R "$R" --branch scan/head`, then
   `gh run cancel <id>`.
+- If `START` is `SHA` itself (the run passed in an earlier attempt), take the line
+  of the first attempt: add `--attempt 1` to `gh run view`. If that says the same,
+  take `START=$(git rev-parse "$SHA^")`.
 - If `START` comes out empty, the job could not tell where to judge from, and the
   report says why. Put that right first: for a passing fault of GitHub, run the
   failed jobs again; a missing `actions: read` needs a change to the workflow, and
   the run of that push is then the one to take.
 - A push that created the branch or rewrote it (a force-push) stays red. The next
   push is judged from the last pass that is still in the history, so what a
-  rewrite brought in is asked about again.
+  rewrite brought in is asked about again. When no pass is left in the history, it
+  is judged as under [How a push is judged](#how-a-push-is-judged), without the
+  first commit.
 
 ## What is not covered
 
@@ -919,6 +974,12 @@ gh run rerun "$RUN" --failed -R "$R"
   caught at the push (public repositories), on pull requests, on pushes without
   one, and by the GitGuardian app, which watches every push and reports to its
   dashboard.
+- The first commit of a history is not checked for secrets by the job: it cannot
+  be put into a pull request.
+- A red push is known only as long as GitHub keeps its run.
+- The jobs `maven-packages` and `security` each take the start. If another push
+  run passes between them, the two differ, and findings of the commit compared
+  with may count as new.
 
 **What the change itself can still influence.** Read such changes with care:
 

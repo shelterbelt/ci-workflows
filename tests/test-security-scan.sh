@@ -474,6 +474,7 @@ scan() {
         RUNNER_TEMP="${TMP}/run/temp" GITHUB_OUTPUT="${TMP}/run/output" \
         EVENT="${EVENT:-pull_request}" REF_TYPE="${REF_TYPE:-branch}" \
         PUSH_START="${PUSH_START:-}" PUSH_PASSED="${PUSH_PASSED:-}" PUSH_ERROR="${PUSH_ERROR:-}" \
+        PUSH_FIRST="${PUSH_FIRST:-}" AGE_WARNING="${AGE_WARNING:-}" \
         PR_HEAD_SHA="${PR_HEAD_SHA-${head_of_pr:-}}" \
         CODE_RULES="${CODE_RULES-false}" EXCLUDE="${EXCLUDE:-}" \
         ONLY="${ONLY:-}" PYTHON_VERSION="${PYTHON_VERSION:-}" TFVARS="${TFVARS:-}" \
@@ -1815,6 +1816,136 @@ assert "they are resolved for the head and for where the push is judged from" \
 EVENT=push PUSH_ERROR="the runs cannot be listed" maven_job
 assert "without a start the job fails" test "${status}" -ne 0
 
+section "a base that cannot be read on a push"
+
+# The start moves only when a push passes, so what fails on the commit compared
+# with fails on every push that follows.
+
+# warned TEXT: the report is to name it.
+warned() {
+  grep -q -F -- "$1" "${results}/warnings"
+}
+
+# since_base: the run of a push judged from the commit before the checked out one.
+since_base() {
+  EVENT=push PUSH_START="$(in_repo rev-parse HEAD~1)" PUSH_PASSED=true "$@"
+}
+
+# Without a report to copy, the stand-in for Trivy fails on that side.
+fresh
+merged
+rm "${TMP}/run/reports/base.json"
+since_base scan
+assert "a base that Trivy fails on is no error on a push" no_errors
+assert "it is named as a warning" warned "Trivy failed on the base"
+assert "and the base is empty, so every finding counts as new" is '.base.findings' '[]'
+scan
+assert "on a pull request it is an error, as before" error "Trivy failed on the base"
+fresh
+merged
+rm "${TMP}/run/reports/head.json"
+since_base scan
+assert "and the head has no such leave on a push" error "Trivy failed on the head"
+
+fresh
+merged
+echo 'not json' >"${TMP}/run/reports/base.json"
+since_base scan
+assert "an unreadable report of Trivy on the base is a warning on a push" warned "trivy: there is no readable report of the base"
+assert "with an empty base" is '.base.findings' '[]'
+assert "and no error" no_errors
+
+code_repo
+SEMGREP_FAILS_ON=base since_base code_scan
+assert "Semgrep failing on the base is a warning on a push" no_errors
+assert "named" warned "Semgrep ended with status 2 on the base"
+assert "with an empty base, not an absent one" is '.base.findings' '[]'
+SEMGREP_FAILS_ON=head since_base code_scan
+assert "on the head it stays an error" error "Semgrep ended with status 2 on the head"
+
+code_repo
+echo 'not json' >"${TMP}/run/reports/semgrep-base.json"
+since_base code_scan
+assert "an unreadable report of the base is a warning on a push" no_errors
+assert "that names the scanner" warned "semgrep: there is no readable report of the base"
+assert "and the base is empty" is '.base.findings' '[]'
+code_scan
+assert "on a pull request it is an error" error "no readable report of the base"
+
+fresh
+write compose.yml 'services: {}'
+commit compose
+write version.txt after
+commit after
+COMPOSE_FAILS_ON=base since_base tool_scan compose
+assert "the own rules failing on the base are a warning on a push" no_errors
+assert "and their base is empty" is '.base.findings' '[]'
+COMPOSE_FAILS_ON=head since_base tool_scan compose
+assert "not on the head" error "the rules ended with status 2 on the head"
+
+fresh
+write requirements.txt 'unresolvable>=1'
+commit broken
+write requirements.txt 'flask>=3'
+commit mended
+PYTHON_VERSION=3.12 since_base scan
+assert "requirements of the base that cannot be resolved are a warning on a push" no_errors
+assert "named with the file" warned "requirements.txt could not be resolved"
+
+fresh
+write requirements.txt 'unresolvable>=1'
+commit broken
+changed_repo requirements.txt 'flask>=3'
+PYTHON_VERSION=3.12 scan
+assert "on a pull request a base that cannot be resolved is an error, as before" error "requirements.txt could not be resolved"
+
+fresh
+write requirements.txt $'--index-url https://example.invalid/simple\nflask'
+commit refused
+write requirements.txt 'flask>=3'
+commit mended
+PYTHON_VERSION=3.12 since_base scan
+assert "also requirements of the base that are refused unread" no_errors
+assert "which are named" warned "has an option that may say where packages come from"
+
+fresh
+write requirements.txt 'flask>=3'
+commit fine
+write requirements.txt 'unresolvable>=1'
+commit broken
+PYTHON_VERSION=3.12 since_base scan
+assert "requirements of the head that cannot be resolved stay an error" error "requirements.txt could not be resolved"
+
+fresh
+write engine/pom.xml "$(pom a)"
+commit poms
+write engine/pom.xml "$(pom b)"
+commit changed
+MVN_FAILS_ON=base since_base maven_job
+assert "Maven failing on the base ends well on a push" test "${status}" -eq 0
+assert "with a warning on the run" logged "::warning::security-scan: Maven could not resolve the packages of the commit compared with"
+assert "and the head's files handed over" test -n "${files}"
+MVN_FAILS_ON=base PR_HEAD_SHA='' EVENT=push PUSH_START="$(in_repo rev-parse HEAD~1)" maven_job
+assert "with no pass too" test "${status}" -eq 0
+MVN_FAILS_ON=head since_base maven_job
+assert "on the head it fails" test "${status}" -ne 0
+
+section "warnings of a weekly run"
+
+fresh
+EVENT=schedule AGE_WARNING="the newest push run is old" scan
+assert "what push-age.sh says is handed to the report" warned "the newest push run is old"
+assert "and shown on the run" logged "::warning::security-scan: the newest push run is old"
+assert "it is no error of a scan" no_errors
+
+fresh
+write version.txt one
+commit one
+PUSH_FIRST=true since_base scan
+assert "that the start is the first commit is handed on" test "$(handed first)" = true
+since_base scan
+assert "and not said otherwise" test "$(handed first)" = false
+
 # --- the action -----------------------------------------------------------
 
 section "the action"
@@ -1837,7 +1968,12 @@ assert "no scan result is uploaded: the only upload is of the Maven files" test 
 assert "it is security-maven" in_step upload "name: security-maven"
 assert "and happens only in the run for the Maven packages" in_step upload "if: inputs.only == 'maven-packages'"
 assert "its digest is the output digest" grep -q -F 'value: ${{ steps.upload.outputs.artifact-digest }}' "${ACTION}"
-assert "the token is given to two steps" test "$(grep -c -F 'GH_TOKEN' "${ACTION}")" -eq 2
+assert "the token is given to three steps" test "$(grep -c -F 'GH_TOKEN' "${ACTION}")" -eq 3
+assert "the one that asks about the age of the earlier pushes" in_step age 'GH_TOKEN: ${{ inputs.github-token }}'
+assert "which runs on a weekly or manual run only" in_step age \
+  "if: inputs.only == '' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')"
+assert "and whose warning reaches the scan" in_step scan 'AGE_WARNING: ${{ steps.age.outputs.warning }}'
+assert "as does whether the start is the first commit" in_step scan 'PUSH_FIRST: ${{ steps.push.outputs.first }}'
 assert "the one that fetches the files" in_step maven 'GH_TOKEN: ${{ inputs.github-token }}'
 assert "and the one that asks about the earlier pushes" in_step push 'GH_TOKEN: ${{ inputs.github-token }}'
 assert "not the one that runs the scanners" test -z "$(step scan | grep -i token)"

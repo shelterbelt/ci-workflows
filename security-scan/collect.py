@@ -688,6 +688,25 @@ def read_errors(path):
         return [line.strip() for line in handle if line.strip()]
 
 
+def base_failure(args, scanner, errors):
+    """A base that cannot be read is an error, except where the caller lets it
+    be (--warnings, on a push): then it is a warning and the base is empty."""
+    text = "there is no readable report of the base"
+    if args.warnings:
+        with open(args.warnings, "a", encoding="utf-8") as handle:
+            handle.write(f"{scanner}: {text}, so every finding counts as new\n")
+    else:
+        errors.append(text)
+
+
+def stand_in(args, base):
+    """An empty base where one that was not read may not stay absent. Nothing is
+    in it, so no finding of the head counts as there before."""
+    if base is None and args.warnings:
+        return {"examined": [], "findings": []}
+    return base
+
+
 def semgrep(args):
     errors = read_errors(args.errors)
     exclude = prefixes(args.exclude)
@@ -726,7 +745,8 @@ def semgrep(args):
             _, found, _ = read_semgrep(args.base_report, line_key(args.base_dir))
             base = {"examined": [], "findings": sorted_findings(found)}
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
-            errors.append("there is no readable report of the base")
+            base_failure(args, "semgrep", errors)
+    base = stand_in(args, base)
 
     covers = "code"
     if args.secret_rules is not None:
@@ -1035,7 +1055,8 @@ def named(args):
             found = read(args.base_report, args.base_dir)[1]
             base = {"examined": [], "findings": sorted_findings(found)}
         except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError):
-            errors.append("there is no readable report of the base")
+            base_failure(args, scanner, errors)
+    base = stand_in(args, base)
 
     notes = left_out(files, exclude) if scanner in ("shellcheck", "mobsfscan") else []
     notes += more[0] if more else []
@@ -1111,7 +1132,8 @@ def trivy(args):
             base = side(*with_resolved(read_report(args.base_report), args.base_python,
                                        args.base_resolved))
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
-            errors.append("there is no readable report of the base")
+            base_failure(args, "trivy", errors)
+    base = stand_in(args, base)
 
     covers = "dependencies and configuration"
     if args.variables:
@@ -1152,6 +1174,7 @@ def main(argv):
         added.add_argument("--head-dir", required=True)
         added.add_argument("--head-report", required=True)
         added.add_argument("--base-report")
+        added.add_argument("--warnings")
         added.add_argument("--errors")
         added.add_argument("--out", required=True)
     for flag in ("--head-python", "--head-resolved", "--base-python", "--base-resolved",
@@ -1170,6 +1193,7 @@ def main(argv):
         added.add_argument("--base-dir")
         added.add_argument("--base-report")
         added.add_argument("--base-empty", action="store_true")
+        added.add_argument("--warnings")
         added.add_argument("--exclude", default="")
         added.add_argument("--errors")
         added.add_argument("--out", required=True)
