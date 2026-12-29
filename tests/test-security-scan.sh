@@ -1185,6 +1185,7 @@ assert "and used for both" is '[.base.examined[] | select(.path | startswith("re
 assert "no build script of a package is run" called "--no-build"
 assert "no settings file of the change takes part" called "--no-config"
 assert "no other Python is downloaded" called "--no-python-downloads"
+assert "and the runner's own one resolves" called "--system"
 assert "for the Python version of the caller" called "--python-version 3.11"
 assert "for the glibc of the runner" called "--python-platform x86_64-manylinux_2_39"
 assert "with a cache of this run" called "--cache-dir ${TMP}/run/temp/security-scan."

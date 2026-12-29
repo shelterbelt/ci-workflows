@@ -282,8 +282,9 @@ fetch_uv() {
 # compile SIDE PATH OUTPUT
 # The platform is the glibc level of ubuntu-24.04: without it uv assumes an older
 # one, and a package that ships wheels for newer ones only cannot be resolved.
+# --system: the runner's interpreter resolves, whatever the folder holds.
 compile() {
-  (cd "$work/$1" && "$uv" pip compile --no-build --no-config --no-python-downloads \
+  (cd "$work/$1" && "$uv" pip compile --system --no-build --no-config --no-python-downloads \
     --python-version "$PYTHON_VERSION" --python-platform x86_64-manylinux_2_39 \
     --cache-dir "$work/uv-cache" --no-header --no-annotate -o "$3" "./$2")
 }
