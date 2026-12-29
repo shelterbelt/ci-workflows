@@ -378,7 +378,8 @@ A comment in a file cannot switch a check off: `trivy:ignore`, `nosemgrep`,
 `shellcheck disable=`, `zizmor: ignore` and `mobsf-ignore` have no effect, and
 Trivy and Semgrep ignore files of the repository are not read. The one exception
 on the settings side is a `.github/zizmor.yml` of the repository, which replaces
-the shared zizmor settings; the report says so.
+the shared zizmor settings; the report says so. A change is judged with the file
+of its base, so adding or changing it counts only once it is merged.
 
 | Input | Required | Meaning |
 |---|---|---|
@@ -995,8 +996,8 @@ In a repository with a job `maven-packages`, run the whole run again (leave out
 - A change that edits the workflow, or a `pom.xml` whose plugins run while Maven
   resolves, can switch off its own check. A direct push that does this can also
   pass, and the next push is then judged from there.
-- A change to the accept list, to `exclude` in the workflow or to
-  `.github/zizmor.yml` changes what is judged. All are visible in the diff.
+- A change to the accept list or to `exclude` in the workflow changes what is
+  judged. Both are visible in the diff.
 
 ## Working on this repository
 

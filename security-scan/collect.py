@@ -830,12 +830,20 @@ def disarm(args):
                 handle.write(changed)
 
 
+def own_settings(repo):
+    """The zizmor settings that the repository has in this folder, or None."""
+    if not repo or ZIZMOR_SETTINGS not in regular_files(repo):
+        return None
+    with open(os.path.join(repo, ZIZMOR_SETTINGS), "rb") as handle:
+        return handle.read()
+
+
 def zizmor_config(args):
     """The repository's own settings when it has some, else: actions are pinned
     by commit, except the owner's shared ones, which may be named by a tag."""
-    if ZIZMOR_SETTINGS in regular_files(args.repo):
-        with open(os.path.join(args.repo, ZIZMOR_SETTINGS), "rb") as handle:
-            data = handle.read()
+    data = own_settings(args.repo)
+    if data is not None:
+        pass
     elif re.match(r"^[A-Za-z0-9][A-Za-z0-9-]*$", args.owner):
         data = ("rules:\n  unpinned-uses:\n    config:\n      policies:\n"
                 f'        "{args.owner}/ci-workflows/*": ref-pin\n'
@@ -1060,8 +1068,13 @@ def named(args):
 
     notes = left_out(files, exclude) if scanner in ("shellcheck", "mobsfscan") else []
     notes += more[0] if more else []
-    if scanner == "zizmor" and ZIZMOR_SETTINGS in files:
-        notes = [f"the {ZIZMOR_SETTINGS} of the repository replaces the shared zizmor settings"]
+    if scanner == "zizmor":
+        used = own_settings(args.settings_dir)
+        notes = []
+        if used is not None:
+            notes.append(f"the {ZIZMOR_SETTINGS} of the repository replaces the shared zizmor settings")
+        if own_settings(args.head_dir) != used:
+            notes.append(f"the change of {ZIZMOR_SETTINGS} counts only once it is in the base")
     write_result(args, scanner, covers, notes, head, base, errors)
 
 
@@ -1193,6 +1206,7 @@ def main(argv):
         added.add_argument("--base-dir")
         added.add_argument("--base-report")
         added.add_argument("--base-empty", action="store_true")
+        added.add_argument("--settings-dir")
         added.add_argument("--warnings")
         added.add_argument("--exclude", default="")
         added.add_argument("--errors")
@@ -1216,7 +1230,7 @@ def main(argv):
     added.add_argument("--targets", required=True)
 
     added = tool("zizmor-config", zizmor_config)
-    added.add_argument("--repo", required=True)
+    added.add_argument("--repo")
     added.add_argument("--owner", default="")
     added.add_argument("--out", required=True)
 
