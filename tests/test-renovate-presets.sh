@@ -32,8 +32,8 @@ finish() {
 
 # The rules, over all files of the folder. One line per rule: true or false, a
 # tab, the name of the rule.
-# shellcheck disable=SC2016
-RULES='
+# read ends with status 1 at the end of its input, which is expected here.
+IFS= read -r -d '' RULES <<'JQ' || true
 def matchers: with_entries(select(.key | startswith("match")));
 def having($key): [.. | objects | select(has($key))];
 def merging: [having("automerge")[] | select(.automerge != false)];
@@ -105,7 +105,7 @@ reduce inputs as $doc ({}; .[input_filename | split("/") | last] = $doc)
            matchUpdateTypes: ["minor"]})
 }
 | to_entries[] | "\(.value)\t\(.key)"
-'
+JQ
 
 # check_presets DIR: prints the lines of RULES for the presets in DIR. Fails
 # when a file is not one JSON object or the rules cannot be evaluated.
