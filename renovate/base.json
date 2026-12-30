@@ -1,0 +1,46 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": "Rhythm, waiting time, limits and the group of safe updates. Merges nothing by itself. List it first, then safe (optional), then held.",
+  "extends": ["config:recommended"],
+  "schedule": ["* * * * 1"],
+  "minimumReleaseAge": "7 days",
+  "minimumReleaseAgeBehaviour": "timestamp-required",
+  "internalChecksFilter": "strict",
+  "platformAutomerge": false,
+  "automergeStrategy": "squash",
+  "prHourlyLimit": 0,
+  "prConcurrentLimit": 4,
+  "vulnerabilityAlerts": {
+    "enabled": true,
+    "prConcurrentLimit": 4
+  },
+  "packageRules": [
+    {
+      "description": "0.x: a minor waits, so offer the patch beside it",
+      "matchCurrentVersion": "/^[^0-9]*0\\./",
+      "separateMinorPatch": true
+    },
+    {
+      "description": "Language runtimes: a minor waits, so offer the patch beside it",
+      "matchPackageNames": ["python", "golang", "go"],
+      "separateMinorPatch": true
+    },
+    {
+      "description": "Safe updates: patches, all in one pull request",
+      "matchUpdateTypes": ["patch"],
+      "groupName": "safe updates",
+      "group": { "branchTopic": "safe-updates" },
+      "prConcurrentLimit": 0,
+      "recreateWhen": "always"
+    },
+    {
+      "description": "Safe updates: minors from 1.0 up, in the same pull request",
+      "matchUpdateTypes": ["minor"],
+      "matchCurrentVersion": "!/^[^0-9]*0\\./",
+      "groupName": "safe updates",
+      "group": { "branchTopic": "safe-updates" },
+      "prConcurrentLimit": 0,
+      "recreateWhen": "always"
+    }
+  ]
+}

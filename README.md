@@ -1,6 +1,7 @@
 # ci-workflows
 
-Shared GitHub Actions building blocks. Eleven composite actions:
+Shared GitHub Actions building blocks: eleven composite actions, and the
+[Renovate presets](#renovate-presets).
 
 | Action | What it does |
 |---|---|
@@ -24,8 +25,8 @@ Use the `v1` tag:
 uses: shelterbelt/ci-workflows/gate@v1
 ```
 
-The tag is for these actions only. Third-party actions stay pinned to a full
-commit hash, with the version in a comment.
+The tag is for these actions and the Renovate presets only. Third-party actions
+stay pinned to a full commit hash, with the version in a comment.
 
 `v1` moves only after this repository's own `ci-ok` check passes, one caller has
 passed with the new commit, and the owner approves. Until a change has been
@@ -828,6 +829,42 @@ file of another job:
 The job `security` then has `needs: [xcode]`, `if: ${{ !cancelled() }}` and
 `actions: read`, and gives `security-report` the inputs
 `artifacts: security-xcode` and `needs: ${{ toJSON(needs) }}`.
+
+## Renovate presets
+
+Three files in `renovate/` hold the rules for dependency updates. Renovate reads
+them; no action uses them. A private repository runs the bot.
+
+| Preset | Listed by | What it does |
+|---|---|---|
+| `base` | every repository with Renovate | Updates on Mondays, once a version is 7 days old. Patches, and minors from 1.0 up, share one pull request. At most four other and four security pull requests are open. Merges nothing by itself |
+| `safe` | a repository that merges its own updates | Patches, and minors from 1.0 up, merge themselves after a green check on top of the current base |
+| `held` | every repository with Renovate | Keeps these for the owner, each on its own branch: majors, minors of `0.x` packages, GitHub Actions, Terraform providers, database images and packages, and minors of Python and Go |
+
+A repository refers to them in its `renovate.json`, at the `v1` tag:
+
+```json
+{
+  "extends": [
+    "github>shelterbelt/ci-workflows//renovate/base#v1",
+    "github>shelterbelt/ci-workflows//renovate/safe#v1",
+    "github>shelterbelt/ci-workflows//renovate/held#v1"
+  ]
+}
+```
+
+- **Keep this order: `base`, `safe`, `held`.** A later rule wins, so `held` has
+  the last word over `safe`.
+- A repository that does not list `safe` merges nothing by itself.
+- A repository's own rules come after all three and win over them. A rule there
+  that turns merging on can undo `held`.
+- A security fix does not wait 7 days. `held` applies to it like to any update.
+- `v1` moves for a preset under the same rules as for an action. Until then, try
+  a change by referring to its full commit hash in place of `v1`.
+
+`tests/test-renovate-presets.sh` fails when a change to a preset would let a held
+update merge itself. A preset that is changed on purpose needs the same change in
+the test.
 
 ## When the check is red
 
