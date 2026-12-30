@@ -1,0 +1,64 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": "Everything that waits for the owner, each on its own branch. Always list it last: a later rule wins.",
+  "packageRules": [
+    {
+      "description": "Majors wait",
+      "matchUpdateTypes": ["major"],
+      "automerge": false,
+      "rebaseWhen": "conflicted",
+      "prConcurrentLimit": 4,
+      "recreateWhen": "auto"
+    },
+    {
+      "description": "Minors of 0.x packages wait",
+      "matchUpdateTypes": ["minor"],
+      "matchCurrentVersion": "/^[^0-9]*0\\./",
+      "groupName": null,
+      "automerge": false,
+      "rebaseWhen": "conflicted",
+      "prConcurrentLimit": 4,
+      "recreateWhen": "auto"
+    },
+    {
+      "description": "GitHub Actions wait",
+      "matchManagers": ["github-actions"],
+      "groupName": null,
+      "automerge": false,
+      "rebaseWhen": "conflicted",
+      "prConcurrentLimit": 4,
+      "recreateWhen": "auto"
+    },
+    {
+      "description": "Terraform providers wait",
+      "matchDatasources": ["terraform-provider"],
+      "groupName": null,
+      "automerge": false,
+      "rebaseWhen": "conflicted",
+      "prConcurrentLimit": 4,
+      "recreateWhen": "auto"
+    },
+    {
+      "description": "Database images and packages wait",
+      "matchDatasources": ["docker", "deb"],
+      "matchPackageNames": [
+        "/(^|/)(postgres|postgresql|mysql|mariadb|mongo|mongodb|redis|valkey)([-_]server)?$/"
+      ],
+      "groupName": null,
+      "automerge": false,
+      "rebaseWhen": "conflicted",
+      "prConcurrentLimit": 4,
+      "recreateWhen": "auto"
+    },
+    {
+      "description": "Minors of language runtimes wait",
+      "matchPackageNames": ["python", "golang", "go"],
+      "matchUpdateTypes": ["minor"],
+      "groupName": null,
+      "automerge": false,
+      "rebaseWhen": "conflicted",
+      "prConcurrentLimit": 4,
+      "recreateWhen": "auto"
+    }
+  ]
+}

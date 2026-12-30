@@ -1,0 +1,19 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": "Turns on self-merging for patches, and for minors from 1.0 up. The only preset that does. List it between base and held.",
+  "packageRules": [
+    {
+      "description": "Patches merge on a green check of the current base",
+      "matchUpdateTypes": ["patch"],
+      "automerge": true,
+      "rebaseWhen": "behind-base-branch"
+    },
+    {
+      "description": "Minors from 1.0 up merge on a green check of the current base",
+      "matchUpdateTypes": ["minor"],
+      "matchCurrentVersion": "!/^[^0-9]*0\\./",
+      "automerge": true,
+      "rebaseWhen": "behind-base-branch"
+    }
+  ]
+}
