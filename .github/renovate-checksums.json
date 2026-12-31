@@ -1,0 +1,26 @@
+{
+  "pins": [
+    {
+      "file": "security-scan/scan.sh",
+      "version": "UV_VERSION",
+      "checksum": "UV_SHA256",
+      "algorithm": "sha256",
+      "url": "https://github.com/astral-sh/uv/releases/download/{version}/uv-x86_64-unknown-linux-gnu.tar.gz",
+      "publisher": "https://github.com/astral-sh/uv/releases/download/{version}/uv-x86_64-unknown-linux-gnu.tar.gz.sha256"
+    },
+    {
+      "file": "security-scan/scan.sh",
+      "version": "VERSION",
+      "checksum": "SHA256",
+      "algorithm": "sha256",
+      "url": "https://github.com/aquasecurity/trivy/releases/download/v{version}/trivy_{version}_Linux-64bit.tar.gz"
+    },
+    {
+      "file": "coverage/coverage.sh",
+      "version": "VERSION",
+      "checksum": "SHA256",
+      "algorithm": "sha256",
+      "url": "https://github.com/k1LoW/octocov/releases/download/v{version}/octocov_v{version}_linux_amd64.tar.gz"
+    }
+  ]
+}

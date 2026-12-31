@@ -1,0 +1,82 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": "Weekly. Reports new versions of the scanners and of the other things pinned here. Every update waits for the owner.",
+  "extends": [
+    "github>shelterbelt/ci-workflows//renovate/base#v1",
+    "github>shelterbelt/ci-workflows//renovate/held#v1"
+  ],
+  "customManagers": [
+    {
+      "description": "Scanner images: digest and the version behind # change together",
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/^security-scan/scan\\.sh$/",
+        "/^shellcheck/shellcheck\\.sh$/",
+        "/^\\.github/workflows/ci\\.yml$/"
+      ],
+      "matchStrings": [
+        "[A-Za-z_]+='(?<depName>[^'@\\s]+)@(?<currentDigest>sha256:[0-9a-f]{64})' # (?<currentValue>v?[0-9]+\\.[0-9]+\\.[0-9]+)",
+        "[A-Z_]+: (?<depName>[^'\"@\\s]+)@(?<currentDigest>sha256:[0-9a-f]{64}) # (?<currentValue>v?[0-9]+\\.[0-9]+\\.[0-9]+)"
+      ],
+      "datasourceTemplate": "docker"
+    },
+    {
+      "description": "uv, which the dependency scan downloads",
+      "customType": "regex",
+      "managerFilePatterns": ["/^security-scan/scan\\.sh$/"],
+      "matchStrings": ["\\nUV_VERSION=(?<currentValue>[0-9]+\\.[0-9]+\\.[0-9]+)\\n"],
+      "depNameTemplate": "astral-sh/uv",
+      "datasourceTemplate": "github-releases"
+    },
+    {
+      "description": "Trivy",
+      "customType": "regex",
+      "managerFilePatterns": ["/^security-scan/scan\\.sh$/"],
+      "matchStrings": ["\\nVERSION=(?<currentValue>[0-9]+\\.[0-9]+\\.[0-9]+)\\n"],
+      "depNameTemplate": "aquasecurity/trivy",
+      "datasourceTemplate": "github-releases",
+      "extractVersionTemplate": "^v(?<version>.*)$"
+    },
+    {
+      "description": "octocov",
+      "customType": "regex",
+      "managerFilePatterns": ["/^coverage/coverage\\.sh$/"],
+      "matchStrings": ["\\nVERSION=(?<currentValue>[0-9]+\\.[0-9]+\\.[0-9]+)\\n"],
+      "depNameTemplate": "k1LoW/octocov",
+      "datasourceTemplate": "github-releases",
+      "extractVersionTemplate": "^v(?<version>.*)$"
+    }
+  ],
+  "pip-compile": {
+    "managerFilePatterns": ["/^security-scan/requirements/mobsfscan\\.txt$/"],
+    "constraints": { "python": "3.12" },
+    "constraintsFiltering": "strict"
+  },
+  "postUpgradeTasks": {
+    "commands": ["node /runner/checksums.cjs"],
+    "fileFilters": ["security-scan/scan.sh", "coverage/coverage.sh"],
+    "executionMode": "branch"
+  },
+  "packageRules": [
+    {
+      "description": "The registry of zizmor gives no release date, so its age is looked at by the owner",
+      "matchPackageNames": ["ghcr.io/zizmorcore/zizmor"],
+      "minimumReleaseAgeBehaviour": "timestamp-optional",
+      "automerge": false
+    },
+    {
+      "description": "No refresh of the list of mobsfscan's packages: compiling it anew takes releases of any age",
+      "matchManagers": ["pip-compile"],
+      "matchUpdateTypes": ["lockFileMaintenance"],
+      "enabled": false
+    },
+    {
+      "description": "Nothing merges itself here, and every update has its own pull request",
+      "matchPackageNames": ["*"],
+      "groupName": null,
+      "automerge": false,
+      "rebaseWhen": "conflicted",
+      "prConcurrentLimit": 4
+    }
+  ]
+}

@@ -9,8 +9,20 @@ set -uo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SCRIPT="${REPO_ROOT}/security-scan/scan.sh"
 ACTION="${REPO_ROOT}/security-scan/action.yml"
-SHA256=c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
-UV_SHA256=5ef099434875a9c9178db4c6d058b829f9b0619aaf9258ee38dec848acc216b9
+LIST="${REPO_ROOT}/security-scan/requirements/mobsfscan.txt"
+
+# The pins are read from the files under test, so that a new version is judged by
+# whether the scan works. Their form is asserted in the section "the pins".
+# pinned NAME: the value that scan.sh gives to NAME, without quotes and comment.
+pinned() {
+  sed -n "s/^$1='\{0,1\}\([^' ]*\).*/\1/p" "${SCRIPT}"
+}
+SHA256="$(pinned SHA256)"
+UV_VERSION="$(pinned UV_VERSION)"
+UV_SHA256="$(pinned UV_SHA256)"
+SEMGREP="$(pinned SEMGREP)"
+ZIZMOR="$(pinned ZIZMOR)"
+MOBSFSCAN_VERSION="$(sed -n 's/^mobsfscan==//p' "${REPO_ROOT}/security-scan/requirements/mobsfscan.in")"
 
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/test-security-scan.XXXXXX")" || exit 1
 trap 'rm -rf "${TMP}"' EXIT
@@ -60,6 +72,26 @@ finish() {
   fi
   [ "${TEST_FORMAT:-}" = tap ] || echo "All assertions passed."
 }
+
+# --- the pins -------------------------------------------------------------
+
+section "the pins"
+
+# line_of_scan PATTERN: scan.sh has exactly one line of this form.
+line_of_scan() {
+  [ "$(grep -c -E "^$1\$" "${SCRIPT}")" -eq 1 ]
+}
+
+number='[0-9]+\.[0-9]+\.[0-9]+'
+hex='[0-9a-f]{64}'
+assert "Trivy has a version of three numbers" line_of_scan "VERSION=${number}"
+assert "and a checksum" line_of_scan "SHA256=${hex}"
+assert "uv has a version of three numbers" line_of_scan "UV_VERSION=${number}"
+assert "and a checksum" line_of_scan "UV_SHA256=${hex}"
+assert "Semgrep is fixed by digest and names its version" \
+  line_of_scan "SEMGREP='semgrep/semgrep@sha256:${hex}' # ${number}"
+assert "ShellCheck too" line_of_scan "SHELLCHECK='koalaman/shellcheck-alpine@sha256:${hex}' # v${number}"
+assert "and zizmor" line_of_scan "ZIZMOR='ghcr\.io/zizmorcore/zizmor@sha256:${hex}' # ${number}"
 
 # --- stand-ins ------------------------------------------------------------
 
@@ -742,7 +774,7 @@ assert "code-rules true: Semgrep runs and writes its result" test "${status}" -e
 assert "it has no errors" no_errors
 assert "the rules are p/default from the registry" called "https://semgrep.dev/c/p/default"
 assert "and are fetched once for both sides" test "$(grep -c 'semgrep.dev' "${TMP}/run/calls")" -eq 1
-assert "the image is fixed by digest" called "semgrep/semgrep@sha256:7addb2e70ff1a67e571b3b5ace219c6148b3cb0ba533008a6e1cf5d6ef164402"
+assert "the image is fixed by digest" called "${SEMGREP}"
 assert "the scan has no network" test "$(grep -c 'semgrep scan' "${TMP}/run/calls")" -eq "$(grep 'semgrep scan' "${TMP}/run/calls" | grep -c -e '--network none')"
 assert "and reads a copy it cannot write" called "/code/head:/src:ro"
 assert "no variable of the job is handed to the container" test -z "$(grep -e ' -e ' -e '--env' "${TMP}/run/calls")"
@@ -1113,7 +1145,7 @@ workflow_repo
 tool_scan zizmor
 assert "workflows, actions and the Dependabot settings are read" called "-- ./.github/dependabot.yml ./.github/workflows/ci.yml ./tools/build/action.yml"
 assert "their number is stated" is '.head.examined' '[{"path":"workflow and action files","count":3,"unit":"files"}]'
-assert "with zizmor fixed by digest" called "ghcr.io/zizmorcore/zizmor@sha256:ecd3ffe6158de1322e05a044ed43749bee12b1dccb7e1a7859bc6ac4b2a1c516"
+assert "with zizmor fixed by digest" called "${ZIZMOR}"
 assert "offline" called "--offline"
 assert "a file it cannot read ends the run instead of being passed over" called "--strict-collection"
 assert "without a network, on a copy it cannot write" test "$(grep -c -e '--network none.*/head:/src:ro.*zizmorcore' "${TMP}/run/calls")" -eq 1
@@ -1264,7 +1296,7 @@ assert "and the runner's own one resolves" called "--system"
 assert "for the Python version of the caller" called "--python-version 3.11"
 assert "for the glibc of the runner" called "--python-platform x86_64-manylinux_2_39"
 assert "with a cache of this run" called "--cache-dir ${TMP}/run/temp/security-scan."
-assert "uv is version 0.14.0" called "https://github.com/astral-sh/uv/releases/download/0.14.0/uv-x86_64-unknown-linux-gnu.tar.gz"
+assert "uv is the pinned version" called "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-x86_64-unknown-linux-gnu.tar.gz"
 assert "no file of the repository changes" test -z "$(in_repo status --porcelain)"
 
 fresh
@@ -1728,11 +1760,21 @@ import sys
 text = open(sys.argv[1]).read().replace("\\\n", " ")
 lines = [x for x in text.splitlines() if x.strip() and not x.lstrip().startswith("#")]
 sys.exit(0 if lines and all("==" in x and "--hash=sha256:" in x for x in lines)
-         and any(x.startswith("mobsfscan==1.2.0 ") for x in lines) else 1)' \
-    "${REPO_ROOT}/security-scan/requirements/mobsfscan.txt"
+         and any(x.startswith("mobsfscan==" + sys.argv[2] + " ") for x in lines) else 1)' \
+    "${LIST}" "${MOBSFSCAN_VERSION}"
 }
 
-assert "every package is fixed by version and hash, and mobsfscan is 1.2.0" requirements_are_pinned
+# The bot reads the command in the head of the list and runs it again. It refuses
+# an option that it does not know, such as --python-platform, and then no longer
+# reports new versions.
+renewable() {
+  grep -q -E '^#    uv pip compile --generate-hashes --python-version=3\.[0-9]+ security-scan/requirements/mobsfscan\.in --output-file=security-scan/requirements/mobsfscan\.txt$' "${LIST}"
+}
+
+assert "one version of mobsfscan is asked for, with three numbers" \
+  test "$(grep -c -E '^mobsfscan==[0-9]+\.[0-9]+\.[0-9]+$' "${REPO_ROOT}/security-scan/requirements/mobsfscan.in")" -eq 1
+assert "every package is fixed by version and hash, and mobsfscan has that version" requirements_are_pinned
+assert "the head of the list holds the command that the bot runs again" renewable
 
 # --- GitHub's dependency review -------------------------------------------
 

@@ -1061,3 +1061,30 @@ in `security-scan/requirements/mobsfscan.txt`, are part of the dependency scan.
 
 This repo shows no coverage figure, because it holds shell scripts and workflow
 actions, not application code.
+
+### New versions of the scanners
+
+Renovate watches what is pinned here, with the settings in `renovate.json`: the
+scanner images, uv, Trivy, octocov, ShellCheck, actionlint, the GitHub Actions
+and mobsfscan. A new version of a scanner arrives as a pull request of its own.
+Nothing merges itself: the owner merges it. It reaches the project repositories
+only when `v1` moves, by the rule under
+[Referencing these actions](#referencing-these-actions).
+
+- uv, Trivy and octocov arrive with their new checksum, written into the same
+  pull request from the table `.github/renovate-checksums.json`. A new download
+  with a checksum needs an entry there. **Do not merge while the status
+  `renovate/artifacts` is red:** the checksum or the list of packages was not
+  renewed.
+- The registry of zizmor gives no release date, so the bot does not wait 7 days
+  for it. Look at the date of the release before you merge.
+- The list of mobsfscan's packages is made from
+  `security-scan/requirements/mobsfscan.in`. The bot renews it by running the
+  command in its head again. Renew it by hand with the same command, run from the
+  root of the repository: with another option, such as `--python-platform`, the
+  bot can no longer read it.
+- **Accepted advisories:** `.github/security-accept.json` accepts advisories in
+  `pyjwt` and `mcp` because no release of mobsfscan allows the fixed versions.
+  Look at this on every update of mobsfscan: when it allows fixed versions, remove
+  their entries. A pull request of the bot for `pyjwt` or `mcp` alone cannot be
+  built until then.

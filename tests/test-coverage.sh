@@ -9,7 +9,9 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SCRIPT="${REPO_ROOT}/coverage/coverage.sh"
 REPORT="${REPO_ROOT}/coverage/report.js"
 ACTION="${REPO_ROOT}/coverage/action.yml"
-SHA256=3aa6973a8e68036b640dac6ef0c5456dda12289c7abbdaf7b919a036555d8e9c
+# Read from the script, so that a new version is judged by whether the action
+# works. The form of the two pins is asserted in the section "the pin".
+SHA256="$(sed -n 's/^SHA256=//p' "${SCRIPT}")"
 
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/test-coverage.XXXXXX")" || exit 1
 trap 'rm -rf "${TMP}"' EXIT
@@ -206,6 +208,11 @@ config() {
 }
 
 # --- cases ----------------------------------------------------------------
+
+section "the pin"
+assert "octocov has a version of three numbers" \
+  test "$(grep -c -E '^VERSION=[0-9]+\.[0-9]+\.[0-9]+$' "${SCRIPT}")" -eq 1
+assert "and a checksum" test "$(grep -c -E '^SHA256=[0-9a-f]{64}$' "${SCRIPT}")" -eq 1
 
 section "coverage, nothing to report"
 fresh
