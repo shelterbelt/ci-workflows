@@ -7,7 +7,9 @@ set -uo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SCRIPT="${REPO_ROOT}/shellcheck/shellcheck.sh"
 ACTION="${REPO_ROOT}/shellcheck/action.yml"
-IMAGE='koalaman/shellcheck-alpine@sha256:9955be09ea7f0dbf7ae942ac1f2094355bb30d96fffba0ec09f5432207544002'
+# Read from the script, so that a new version is judged by whether the action
+# works. Its form is asserted below.
+IMAGE="$(sed -n "s/^image='\([^']*\)'.*/\1/p" "${SCRIPT}")"
 
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/test-shellcheck.XXXXXX")" || exit 1
 TMP="$(cd "${TMP}" && pwd -P)"
@@ -278,6 +280,8 @@ printf '%s\n' ${args[@]+"${args[@]}"} >"${TMP}/got"
 assert "no network, a read-only mount, the pinned image and errors only" cmp -s "${TMP}/wanted" "${TMP}/got"
 printf '%s\0' pull --quiet "${IMAGE}" >"${TMP}/wanted"
 assert "pulls the pinned image" cmp -s "${TMP}/wanted" "${TMP}/stand-in/pull.args"
+assert "the image is fixed by digest" \
+  grep -q -x -E 'koalaman/shellcheck-alpine@sha256:[0-9a-f]{64}' <<<"${IMAGE}"
 assert "the image carries its version in a comment" grep -q -E "${IMAGE}'? +# v[0-9]+\.[0-9]+\.[0-9]+$" "${SCRIPT}"
 
 # --- the action -----------------------------------------------------------
