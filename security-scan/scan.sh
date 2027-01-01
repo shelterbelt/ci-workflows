@@ -60,7 +60,7 @@ SEMGREP='semgrep/semgrep@sha256:7addb2e70ff1a67e571b3b5ace219c6148b3cb0ba533008a
 RULES_URL='https://semgrep.dev/c/p/default'
 # The image of the action shellcheck.
 SHELLCHECK='koalaman/shellcheck-alpine@sha256:9955be09ea7f0dbf7ae942ac1f2094355bb30d96fffba0ec09f5432207544002' # v0.11.0
-ZIZMOR='ghcr.io/zizmorcore/zizmor@sha256:ecd3ffe6158de1322e05a044ed43749bee12b1dccb7e1a7859bc6ac4b2a1c516' # 1.33.1
+ZIZMOR='ghcr.io/zizmorcore/zizmor@sha256:7f345fd799c6c70a228d2e32e36cd5cf679fd622bc4431bc9cd8a8c02cda27c3' # 1.34.0
 
 fail() {
   echo "::error::security-scan: $1"
