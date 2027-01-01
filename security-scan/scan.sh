@@ -59,7 +59,7 @@ SEMGREP='semgrep/semgrep@sha256:7addb2e70ff1a67e571b3b5ace219c6148b3cb0ba533008a
 # Actions cache can be written by other jobs.
 RULES_URL='https://semgrep.dev/c/p/default'
 # The image of the action shellcheck.
-SHELLCHECK='koalaman/shellcheck-alpine@sha256:9955be09ea7f0dbf7ae942ac1f2094355bb30d96fffba0ec09f5432207544002' # v0.11.0
+SHELLCHECK='koalaman/shellcheck-alpine@sha256:6c27438a73fe4eefccc8ec6043f212f3fa13c29d7588abc24338ecd11c4245dd' # v0.12.0
 ZIZMOR='ghcr.io/zizmorcore/zizmor@sha256:ecd3ffe6158de1322e05a044ed43749bee12b1dccb7e1a7859bc6ac4b2a1c516' # 1.33.1
 
 fail() {
