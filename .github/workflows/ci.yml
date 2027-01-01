@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   unit:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     permissions:
       contents: read
@@ -36,7 +36,7 @@ jobs:
 
   # Runs the actions the way a caller would.
   smoke:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 12
     permissions:
       contents: read
@@ -196,7 +196,7 @@ jobs:
           bash "$fixtures" check unexamined "$results"
 
   lint:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     permissions:
       contents: read
@@ -224,7 +224,7 @@ jobs:
   # CodeQL reads the code of the change in jobs that judge nothing. No cache is
   # restored or saved: a change could leave something there for the verdict.
   codeql:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 20
     permissions:
       contents: read
@@ -256,7 +256,7 @@ jobs:
   security:
     needs: [codeql]
     if: ${{ !cancelled() }}
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 20
     permissions:
       contents: read
@@ -309,7 +309,7 @@ jobs:
   security-comment:
     needs: [security]
     if: ${{ !cancelled() }}
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions:
       contents: read
@@ -328,7 +328,7 @@ jobs:
   ci-ok:
     needs: [unit, smoke, lint, codeql, security, security-comment]
     if: always()
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions: {}
     steps:
